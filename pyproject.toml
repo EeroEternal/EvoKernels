@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "evokernels"
 version = "0.2.1"
-description = "Inference kernel adapters for Evolith, XEngine and zstep"
+description = "Inference kernel adapters for Evolith and XEngine"
 readme = "README.md"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
