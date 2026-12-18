@@ -1,8 +1,24 @@
 # EvoKernels
 
 A standalone Python library for inference operators shared across engine projects.
-The first adapter follows the MXFP8 linear interface used in XEngine on SM120.
-It calls the installed FlashInfer implementation without modifying its modules.
+The SM120 package contains the CUDA, Triton and FlashInfer integration sources
+from XEngine at `d25cfd58ebf1122b942fe3ec723d7cb0c1bf741c`. XEngine's MIT notices
+and license are retained. Third-party FlashInfer and b12x are supplied by the
+offline runtime. The wheel does not redistribute the upstream overlay.
+
+| Module under `evokernels.sm120` | Contents |
+| --- | --- |
+| `dsv41_native_ops`, `b12x_w4a8_compact` | DeepSeek Triton attention, FlashInfer MXFP8, adaptive CuTe W4A8 MoE |
+| `qwen35_ops`, `qwen4_ops`, `hy4_ops`, `tree_gdn` | Model operators, GDN, CUDA helpers and Top-K |
+| `primitives`, `moe_router`, `norm_quant` | Shared Triton primitives, routing and RMSNorm quantization |
+| `nvfp4_attn_preprocess`, `mla_prefill_patch` | CUDA preprocessing and optional FlashInfer transforms |
+| `shm_allreduce`, `kv_rans_codec` | PCIe shared memory collectives and KV compression |
+
+Importing the package does not install FlashInfer patches. The optional install
+functions modify process state and should only be invoked during explicit
+worker initialization. The standalone modules use the EVOKERNELS_ prefix for
+configuration. Offline GPU execution also needs compatible Triton, NumPy,
+CUDA build tools and operator-specific dependencies such as CuTe DSL and b12x.
 
 ## Usage
 
@@ -10,7 +26,7 @@ Build with `uv build --wheel`. Install the wheel into an offline GPU runtime
 that already contains compatible CUDA, PyTorch and FlashInfer builds.
 
 ```sh
-python -m pip install --no-index --no-deps dist/evokernels-0.1.0-py3-none-any.whl
+python -m pip install --no-index --no-deps dist/evokernels-0.2.1-py3-none-any.whl
 ```
 
 Bind once at startup. Pass BF16 activations and existing prepacked weights.
@@ -39,6 +55,17 @@ errors propagate to the caller. There is no implicit fallback or tuning.
   the wheel installed. This synthetic smoke test compares signed unit inputs
   against a PyTorch reference and checks output buffer reuse.
 
-The adapter is opt-in. Engine integration, alternative kernels and workload
-dispatch are future work. Correctness gates, independent measurements and
-promotion decisions stay with Evolith. No speedup is claimed.
+The smoke script also checks Triton RMSNorm quantization and CUDA NVFP4 K/V
+packing, scales and QK correction. It does not certify every operator or measure
+throughput.
+
+## Evolith integration
+
+The XEngine SM120 worker installs a pinned
+wheel offline and imports `evokernels.sm120` directly. See the
+[historical 0.2.0 validation report](docs/sm120-wheel-validation.md) for artifact identities,
+test coverage and the unresolved GDN accuracy gate.
+
+Evolith projects reviewed kernel edits into the candidate wheel before
+measurement. Correctness, independent measurements and admission remain
+in the coordinator. Running services require a separate deployment decision.
