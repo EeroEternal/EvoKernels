@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 uv build --wheel --out-dir "$work"
+python3 -m zipfile -l "$(find "$work" -name "*.whl" -print -quit)" | grep -F ".dist-info/licenses/LICENSE" > /dev/null
 uv venv "$work/venv"
 uv pip install --python "$work/venv/bin/python" --no-index "$work"/*.whl
 "$work/venv/bin/python" -I -m unittest discover -s tests "$@"
