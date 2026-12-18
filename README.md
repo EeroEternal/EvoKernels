@@ -62,11 +62,11 @@ throughput.
 
 ## Evolith integration
 
-Evolith checks source parity via `evolith evokernels-check` and accepts
-`git diff --full-index` patches for existing files under `src/evokernels/sm120/`
-through `evolith zstep-submit`. It translates edits into the isolated engine
-sandbox. Both engines retain their offline source layout and existing checks.
-The wheel is not automatically loaded by serving processes.
+The SM120 worker integration branches for XEngine and zstep install a pinned
+wheel offline and import `evokernels.sm120` directly. See the
+[validation report](docs/sm120-wheel-validation.md) for artifact identities,
+test coverage and the unresolved GDN accuracy gate.
 
-Use the Evolith guide `docs/evokernels.md` for the baseline check, automatic
-campaigns and reviewing returned patches. The library never approves a winner.
+Evolith projects reviewed kernel edits into the candidate wheel before
+measurement. Correctness, independent measurements and admission remain
+in the coordinator. Running services require a separate deployment decision.
