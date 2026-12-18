@@ -1,0 +1,69 @@
+import ast
+from pathlib import Path
+import unittest
+
+from evokernels import env_config, sm120
+from evokernels.sm120.b12x_w4a8_compact import select_compact_w4a8_stages
+from evokernels.sm120.mla_prefill_patch import transform_prefill_mg_source
+from evokernels.sm120.primitives.manifest import REGISTERED_PRIMITIVES
+
+
+class InstalledKernelTests(unittest.TestCase):
+    def test_wheel_sources(self):
+        root = Path(sm120.__file__).parent
+        for name in (
+            "qwen35_ops",
+            "kv_rans_codec",
+            "nvfp4_attn_preprocess",
+            "shm_allreduce",
+        ):
+            for suffix in (".cpp", "_kernels.cu"):
+                self.assertGreater((root / "csrc" / (name + suffix)).stat().st_size, 0)
+        for source in root.rglob("*.py"):
+            tree = ast.parse(source.read_bytes(), filename=str(source))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    self.assertNotIn(
+                        (node.module or "").split(".")[0],
+                        {"zstep_worker", "xengine_worker"},
+                    )
+        for primitive in REGISTERED_PRIMITIVES.values():
+            module, function = primitive["entrypoint"].split(":")
+            self.assertTrue(module.startswith("evokernels.sm120."))
+            source = root.joinpath(*module.split(".")[2:]).with_suffix(".py")
+            self.assertIn(
+                function,
+                {
+                    node.name
+                    for node in ast.parse(source.read_bytes()).body
+                    if isinstance(node, ast.FunctionDef)
+                },
+            )
+
+    def test_compact_schedule_boundaries(self):
+        for n, stages in ((384, 2), (448, 4)):
+            wave = 2 * ((n + 127) // 128)
+            for sms, projection in ((wave, 8), (wave - 1, 4)):
+                self.assertEqual(
+                    select_compact_w4a8_stages(
+                        max_tokens=1, num_topk=1, n=n, sm_count=sms
+                    ),
+                    (projection, stages),
+                )
+        with self.assertRaises(ValueError):
+            select_compact_w4a8_stages(max_tokens=0, num_topk=1, n=128, sm_count=120)
+
+    def test_config_and_unsupported_prefill(self):
+        self.assertFalse(
+            env_config.parse_qwen_fused_gdn_enabled(
+                {"EVOKERNELS_QWEN_ENABLE_FUSED_GDN": "0"}
+            )
+        )
+        self.assertEqual(env_config.parse_qwen_gdn_decode_mode({}), "auto")
+        with self.assertRaises(ValueError):
+            env_config.parse_qwen_gdn_prefill_mode(
+                {"EVOKERNELS_QWEN_GDN_PREFILL_MODE": "unknown"}
+            )
+        self.assertIsNone(
+            transform_prefill_mg_source("class UnifiedPrefillMGKernel: pass")
+        )
