@@ -2,8 +2,7 @@
 
 A standalone Python library for inference operators shared across engine projects.
 The SM120 package contains the CUDA, Triton and FlashInfer integration sources
-from XEngine at `c48a075e44219373073b9c3b51f577d707037a5e`. Its matching zstep
-revision is `6b357ba25805692b1d67802315b50ed312c81eba`. XEngine's MIT notices
+from XEngine at `d25cfd58ebf1122b942fe3ec723d7cb0c1bf741c`. XEngine's MIT notices
 and license are retained. Third-party FlashInfer and b12x are supplied by the
 offline runtime. The wheel does not redistribute the upstream overlay.
 
@@ -62,9 +61,9 @@ throughput.
 
 ## Evolith integration
 
-The SM120 worker integration branches for XEngine and zstep install a pinned
-wheel offline and import `evokernels.sm120` directly. See the
-[validation report](docs/sm120-wheel-validation.md) for artifact identities,
+The XEngine SM120 worker installs a pinned
+wheel offline and imports `evokernels.sm120` directly. See the
+[historical 0.2.0 validation report](docs/sm120-wheel-validation.md) for artifact identities,
 test coverage and the unresolved GDN accuracy gate.
 
 Evolith projects reviewed kernel edits into the candidate wheel before
