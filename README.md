@@ -26,7 +26,7 @@ Build with `uv build --wheel`. Install the wheel into an offline GPU runtime
 that already contains compatible CUDA, PyTorch and FlashInfer builds.
 
 ```sh
-python -m pip install --no-index --no-deps dist/evokernels-0.2.1-py3-none-any.whl
+python -m pip install --no-index --no-deps dist/evokernels-0.2.2-py3-none-any.whl
 ```
 
 Bind once at startup. Pass BF16 activations and existing prepacked weights.
@@ -51,6 +51,9 @@ errors propagate to the caller. There is no implicit fallback or tuning.
 
 - Run `./scripts/ci_linux.sh --quiet` on intranet Linux with uv. It builds a
   wheel and tests the installed package with CPU test doubles.
+- Run `python scripts/check_reserved_slots.py` in the offline SM120 runtime.
+  It checks that padded QSA rows and grouped GDN verification leave the
+  reserved slot unchanged while matching independent per-row scratch storage.
 - Run `python scripts/check_sm120.py` inside the offline SM120 runtime with
   the wheel installed. This synthetic smoke test compares signed unit inputs
   against a PyTorch reference and checks output buffer reuse.

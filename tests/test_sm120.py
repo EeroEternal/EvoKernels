@@ -67,3 +67,50 @@ class InstalledKernelTests(unittest.TestCase):
         self.assertIsNone(
             transform_prefill_mg_source("class UnifiedPrefillMGKernel: pass")
         )
+
+
+class ReservedSlotTests(unittest.TestCase):
+    def test_reserved_slot_is_optional_and_forwarded(self):
+        root = Path(sm120.__file__).parent
+        for filename, name, grouped in (
+            ("qwen4_ops.py", "qwen4_qsa_prologue_decode", False),
+            ("qwen4_ops.py", "qwen4_qsa_prologue_varlen", False),
+            ("qwen35_ops.py", "linear_attn_spec_verify_grouped", True),
+        ):
+            with self.subTest(name=name):
+                tree = ast.parse((root / filename).read_text())
+                fn = next(
+                    f
+                    for f in tree.body
+                    if isinstance(f, ast.FunctionDef) and f.name == name
+                )
+                defaults = dict(
+                    zip(
+                        (arg.arg for arg in fn.args.kwonlyargs),
+                        fn.args.kw_defaults,
+                        strict=True,
+                    )
+                )
+                self.assertEqual(ast.literal_eval(defaults["dummy_slot"]), -1)
+                calls = [node for node in ast.walk(fn) if isinstance(node, ast.Call)]
+                if grouped:
+                    launch = next(
+                        c
+                        for c in calls
+                        if ast.unparse(c.func).endswith(
+                            ".launch_gdn_verify_mtp_vk_grouped"
+                        )
+                    )
+                    self.assertEqual(ast.unparse(launch.args[-1]), "dummy_slot")
+                else:
+                    launch = next(
+                        c
+                        for c in calls
+                        if ast.unparse(c.func).startswith(
+                            "_qwen4_qsa_qkv_and_idxq_prologue_kernel["
+                        )
+                    )
+                    self.assertIn(
+                        ("DUMMY_SLOT", "dummy_slot"),
+                        [(kw.arg, ast.unparse(kw.value)) for kw in launch.keywords],
+                    )
