@@ -114,3 +114,14 @@ class ReservedSlotTests(unittest.TestCase):
                         ("DUMMY_SLOT", "dummy_slot"),
                         [(kw.arg, ast.unparse(kw.value)) for kw in launch.keywords],
                     )
+
+
+class LocalTop2Tests(unittest.TestCase):
+    def test_splitv_local_top2_kernel_present_and_cache_bumped(self):
+        root = Path(sm120.__file__).parent
+        cu = (root / "csrc" / "qwen35_ops_kernels.cu").read_text()
+        py = (root / "qwen35_ops.py").read_text()
+        self.assertIn("local_top2_bf16_split_vec_kernel", cu)
+        self.assertIn("local_top2_bf16_reduce_splits_kernel", cu)
+        self.assertIn("cudaStreamIsCapturing", cu)
+        self.assertIn("evokernels_qwen35_ops_sm120_v23_ext", py)
