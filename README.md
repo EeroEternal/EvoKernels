@@ -76,3 +76,23 @@ test coverage and the unresolved GDN accuracy gate.
 Evolith projects reviewed kernel edits into the candidate wheel before
 measurement. Correctness, independent measurements and admission remain
 in the coordinator. Running services require a separate deployment decision.
+
+## SM120 row order in compressed AllReduce
+
+For TP8 prefill on PXB hosts, construct `HostMappedShmAllReduce` with
+`enable_pxb_p2p=True, enable_pxb_bfp=1, blocks=8, stable_bfp_rows=True`
+on **every rank**. Pass the same two-dimensional shape on all ranks.
+This option defaults to false. It applies to the two-shot compressed
+`all_reduce` path for contiguous BF16 matrices with 2048 columns. The existing
+small-message path, uncompressed size window and fused operators are unchanged.
+
+The usual flat partition can assign a column to a different reducing rank
+when the row moves. Local and remote operands are rounded differently.
+The optional layout assigns each 256-column stripe to a fixed owner on
+every row, without an extra transpose buffer or collective launch. This
+changes the rounding pattern relative to the default. It does not guarantee
+identical model outputs across batch sizes or equivalence to uncompressed BF16.
+
+To compare with an explicit transpose and check row permutations, run
+`torchrun --nproc-per-node=8 scripts/check_stable_bfp_rows.py` in the offline
+GPU environment with the candidate wheel installed and sufficient shared memory.
