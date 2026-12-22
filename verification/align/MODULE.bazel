@@ -1,0 +1,2 @@
+module(name = "xe_align")
+bazel_dep(name = "rattle")
