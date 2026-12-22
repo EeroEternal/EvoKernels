@@ -170,6 +170,15 @@ class ReservedSlotTests(unittest.TestCase):
         dot_src = ast.get_source_segment(src, defs["_stable_tile_dot"]) or ""
         self.assertNotIn("ieee", dot_src)
 
+    def test_fused_ar_mhc_channel_and_preload_present(self):
+        root = Path(sm120.__file__).parent
+        py_src = (root / "shm_allreduce.py").read_text(encoding="utf-8")
+        cu_src = (root / "csrc" / "shm_allreduce_kernels.cu").read_text(encoding="utf-8")
+        self.assertIn("class HostMappedShmArMhc:", py_src)
+        self.assertIn("evokernels_shm_allreduce_sm120_v42_ext", py_src)
+        self.assertIn("rows <= 16", cu_src)
+        self.assertIn("Pack128Bf16 b0{pre_b0}", cu_src)
+
 
 class LocalTop2Tests(unittest.TestCase):
     def test_splitv_local_top2_kernel_present_and_cache_bumped(self):
