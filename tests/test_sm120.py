@@ -116,6 +116,18 @@ class ReservedSlotTests(unittest.TestCase):
                     )
 
 
+    def test_prefill_compressor_ring_gpu_kernel_present(self):
+        root = Path(sm120.__file__).parent
+        tree = ast.parse((root / "dsv41_native_ops.py").read_text(encoding="utf-8"))
+        defs = {
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        self.assertIn("_update_prefill_compressor_ring_gpu_kernel", defs)
+        self.assertIn("update_prefill_compressor_ring_gpu_sm120", defs)
+
+
 class LocalTop2Tests(unittest.TestCase):
     def test_splitv_local_top2_kernel_present_and_cache_bumped(self):
         root = Path(sm120.__file__).parent

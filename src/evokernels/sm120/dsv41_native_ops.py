@@ -1401,7 +1401,7 @@ def all_causal_slots_sm120(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["eff_max_c"])
 def _indexer_paged_score_sm120_kernel(
     q_ptr,
     w_ptr,
@@ -1536,7 +1536,7 @@ def indexer_paged_score_sm120(
     return scores_out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["stride_top", "k_sel"])
 def _indexer_map_topk_slots_kernel(
     top_vals_ptr,
     top_c_ptr,
@@ -2086,6 +2086,102 @@ def fused_mtp_ctx_kv_epilogue_sm120(
         HALF_R=int(rope_dim) // 2,
         BLOCK_D=block_d,
         eps=float(eps),
+        num_warps=4,
+    )
+
+
+@triton.jit
+def _update_prefill_compressor_ring_gpu_kernel(
+    state_ptr,
+    proj_ptr,
+    slots_ptr,
+    pos_ptr,
+    ring_idx_ptr,
+    valid_ptr,
+    qsl_ptr,
+    prev_kv_ptr,
+    prev_sc_ptr,
+    stride_prev_kv,
+    stride_prev_sc,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """GPU-resident per-sequence cr=2 compressor ring restore + tail update (CUDA-Graph safe)."""
+    seq_id = tl.program_id(0).to(tl.int64)
+    s_beg = tl.load(qsl_ptr + seq_id).to(tl.int64)
+    s_end = tl.load(qsl_ptr + seq_id + 1).to(tl.int64)
+    if s_end <= s_beg:
+        return
+
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < HEAD_DIM
+
+    # Restore the preceding even pair for the first row of this sequence before overwriting its ring.
+    slot0 = tl.load(slots_ptr + s_beg).to(tl.int64)
+    ridx0 = tl.load(ring_idx_ptr + s_beg).to(tl.int64)
+    st0_base = state_ptr + ((slot0 * 8 + ridx0) * 2) * HEAD_DIM
+    h_kv = tl.load(st0_base + offs, mask=mask, other=0.0)
+    h_sc = tl.load(st0_base + HEAD_DIM + offs, mask=mask, other=-1.0e30)
+    tl.store(prev_kv_ptr + s_beg * stride_prev_kv + offs, h_kv, mask=mask)
+    tl.store(prev_sc_ptr + s_beg * stride_prev_sc + offs, h_sc, mask=mask)
+
+    # At most eight even positions survive in the 8-slot ring; each targets a distinct ring cell.
+    start = tl.maximum(s_beg, s_end - 16)
+    pos_start = tl.load(pos_ptr + start).to(tl.int32)
+    start = start + (pos_start & 1)
+    for k in tl.static_range(8):
+        r = start + 2 * k
+        if r < s_end:
+            is_v = tl.load(valid_ptr + r).to(tl.int1)
+            if is_v:
+                sl = tl.load(slots_ptr + r).to(tl.int64)
+                ri = tl.load(ring_idx_ptr + r).to(tl.int64)
+                st_base = state_ptr + ((sl * 8 + ri) * 2) * HEAD_DIM
+                p_base = proj_ptr + r * (2 * HEAD_DIM)
+                kv_v = tl.load(p_base + offs, mask=mask, other=0.0)
+                sc_v = tl.load(p_base + HEAD_DIM + offs, mask=mask, other=0.0)
+                tl.store(st_base + offs, kv_v, mask=mask)
+                tl.store(st_base + HEAD_DIM + offs, sc_v, mask=mask)
+
+
+def update_prefill_compressor_ring_gpu_sm120(
+    state: torch.Tensor,
+    projections: torch.Tensor,
+    slots: torch.Tensor,
+    positions: torch.Tensor,
+    ring_index: torch.Tensor,
+    valid: torch.Tensor,
+    qsl: torch.Tensor,
+    previous_kv: torch.Tensor,
+    previous_score: torch.Tensor,
+    num_seqs: int,
+) -> None:
+    """Restore per-sequence ring history and write surviving even pairs without host sync."""
+    if num_seqs <= 0:
+        return
+    head_dim = int(state.shape[-1])
+    if (
+        not state.is_contiguous()
+        or not projections.is_contiguous()
+        or int(projections.shape[1]) != 2 * head_dim
+        or int(qsl.numel()) < num_seqs + 1
+    ):
+        raise ValueError("Invalid prefill compressor ring tensor layout")
+    block_d = triton.next_power_of_2(head_dim)
+    _update_prefill_compressor_ring_gpu_kernel[(int(num_seqs),)](
+        state,
+        projections,
+        slots,
+        positions,
+        ring_index,
+        valid,
+        qsl,
+        previous_kv,
+        previous_score,
+        previous_kv.stride(0),
+        previous_score.stride(0),
+        HEAD_DIM=head_dim,
+        BLOCK_D=block_d,
         num_warps=4,
     )
 
