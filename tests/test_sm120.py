@@ -124,4 +124,4 @@ class LocalTop2Tests(unittest.TestCase):
         self.assertIn("local_top2_bf16_split_vec_kernel", cu)
         self.assertIn("local_top2_bf16_reduce_splits_kernel", cu)
         self.assertIn("cudaStreamIsCapturing", cu)
-        self.assertIn("evokernels_qwen35_ops_sm120_v23_ext", py)
+        self.assertIn("evokernels_qwen35_ops_sm120_v24_ext", py)
