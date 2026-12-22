@@ -1,6 +1,6 @@
 # SM120 router and grouping checks
 
-These checks cover two kernels in the 0.2.6 wheel. They are optional and run
+These checks cover two kernels in the 0.2.7 wheel. They are optional and run
 outside the installed runtime. The Linux CI entry point checks the wheel it just
 built, including uncommitted edits. Source drift in either extracted function
 fails before compilation and needs review.
@@ -19,7 +19,7 @@ EVOKERNELS_VERIFY_SM120=1 ./scripts/ci_linux.sh
 For a specific wheel or Git commit, run one of
 
 ```sh
-verification/equiv/verify.sh ir --wheel dist/evokernels-0.2.6-py3-none-any.whl
+verification/equiv/verify.sh ir --wheel dist/evokernels-0.2.7-py3-none-any.whl
 verification/equiv/verify.sh ir --ref HEAD
 ```
 

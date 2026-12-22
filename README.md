@@ -26,7 +26,7 @@ Build with `uv build --wheel`. Install the wheel into an offline GPU runtime
 that already contains compatible CUDA, PyTorch and FlashInfer builds.
 
 ```sh
-python -m pip install --no-index --no-deps dist/evokernels-0.2.6-py3-none-any.whl
+python -m pip install --no-index --no-deps dist/evokernels-0.2.7-py3-none-any.whl
 ```
 
 Bind once at startup. Pass BF16 activations and existing prepacked weights.
@@ -77,6 +77,10 @@ Evolith projects reviewed kernel edits into the candidate wheel before
 measurement. Correctness, independent measurements and admission remain
 in the coordinator. Running services require a separate deployment decision.
 
+For planned multi-backend onboarding (`sm90`, `sm100`, `dcu`, `ascend`, `sail`),
+see [docs/multi-backend-layout.md](docs/multi-backend-layout.md) and
+`evokernels.BACKEND_LAYOUTS` / `evokernels.installed_backends()`.
+
 ## SM120 row order in compressed AllReduce
 
 For TP8 prefill on PXB hosts, construct `HostMappedShmAllReduce` with
@@ -96,3 +100,19 @@ identical model outputs across batch sizes or equivalence to uncompressed BF16.
 To compare with an explicit transpose and check row permutations, run
 `torchrun --nproc-per-node=8 scripts/check_stable_bfp_rows.py` in the offline
 GPU environment with the candidate wheel installed and sufficient shared memory.
+
+### SM120 GDN decode parity
+
+Run `python scripts/check_gdn_decode.py` against an installed wheel on SM120
+with Triton 3.8. It compares the four-value-head CUDA paths with the Triton
+fallback on identical initial state, including inactive rows and both gate
+functions. The dot-product contraction order follows the generated SM120
+instructions. Recheck this assumption after compiler updates. These finite
+tests do not guarantee identical results for all inputs or other targets.
+
+### Wheel version check
+
+Fetch the latest main branch before running Linux CI on a PR. CI compares
+wheel inputs with local `origin/main` and requires a higher numeric X.Y.Z
+version when they change. Set `EVOKERNELS_BASE_REF` to a fetched base
+commit for an offline checkout. Recheck after another release merges.
