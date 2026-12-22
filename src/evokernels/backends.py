@@ -154,6 +154,9 @@ def find_forbidden_imports(source: str, *, relpath: str, backend: str) -> tuple[
     return tuple(violations)
 
 
+_IGNORED_CACHE_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
+
+
 def validate_backend_tree(root: Path, *, backend: str) -> list[str]:
     """Validate path layout and import portability across one backend directory tree."""
     spec = backend_layout(backend)
@@ -161,18 +164,27 @@ def validate_backend_tree(root: Path, *, backend: str) -> list[str]:
     if not root.is_dir():
         return [f"Missing backend directory: {root}"]
     seen_files = 0
+    resolved_root = root.resolve()
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or "__pycache__" in path.parts:
+        if "__pycache__" in path.parts:
             continue
-        if path.suffix not in spec.allowed_suffixes:
+        if path.is_symlink():
+            rel = path.relative_to(root).as_posix()
+            errors.append(f"Symlink not allowed in {spec.backend}: {rel}")
+            continue
+        if not path.is_file():
+            continue
+        if path.suffix in _IGNORED_CACHE_SUFFIXES:
             continue
         seen_files += 1
         rel = path.relative_to(root).as_posix()
-        if not spec.is_allowed_relpath(rel):
+        if path.resolve() != resolved_root / rel or not spec.is_allowed_relpath(rel):
             errors.append(f"Unsupported path for {spec.backend}: {rel}")
             continue
         if path.suffix == ".py":
-            bad = find_forbidden_imports(path.read_text(encoding="utf-8"), relpath=rel, backend=spec.backend)
+            bad = find_forbidden_imports(
+                path.read_text(encoding="utf-8"), relpath=rel, backend=spec.backend
+            )
             for item in bad:
                 errors.append(f"Forbidden import `{item}` in {spec.backend}/{rel}")
     if seen_files == 0:
