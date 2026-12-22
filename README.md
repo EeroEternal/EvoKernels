@@ -77,6 +77,10 @@ Evolith projects reviewed kernel edits into the candidate wheel before
 measurement. Correctness, independent measurements and admission remain
 in the coordinator. Running services require a separate deployment decision.
 
+For planned multi-backend onboarding (`sm90`, `sm100`, `dcu`, `ascend`, `sail`),
+see [docs/multi-backend-layout.md](docs/multi-backend-layout.md) and
+`evokernels.BACKEND_LAYOUTS` / `evokernels.installed_backends()`.
+
 ## SM120 row order in compressed AllReduce
 
 For TP8 prefill on PXB hosts, construct `HostMappedShmAllReduce` with
