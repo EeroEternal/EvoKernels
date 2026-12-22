@@ -1,0 +1,27 @@
+#![targets("x86_64-linux")]
+// In the serialized TP8 model the first exchange joins adjacent ranks.
+// The second exchange reaches all pairs via a same-parity representative.
+#[total]
+pub fn relay(src: u32, dst: u32) -> u32
+    requires { src < 8 }
+    requires { dst < 8 }
+    ensures range { result < 8 }
+    ensures first { result / 2 ≡ src / 2 }
+    ensures second { result % 2 ≡ dst % 2 }
+{
+    (src / 2) * 2 + dst % 2
+}
+
+// Steps are 1-based. The relay step is strictly between the last use
+// of the two-slot PXB buffer and the next use.
+#[total]
+pub fn handshake(step: u64) -> u64
+    requires { 2 < step }
+    ensures prev { result ≡ step - 1 }
+    ensures after { step - 2 < result }
+    ensures before { result < step }
+    ensures alternate { (result - 1) % 2 + (step - 1) % 2 ≡ 1 }
+    ensures reuse { (step - 3) % 2 ≡ (step - 1) % 2 }
+{
+    step - 1
+}
