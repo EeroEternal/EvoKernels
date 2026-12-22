@@ -127,6 +127,35 @@ class ReservedSlotTests(unittest.TestCase):
         self.assertIn("_update_prefill_compressor_ring_gpu_kernel", defs)
         self.assertIn("update_prefill_compressor_ring_gpu_sm120", defs)
 
+    def test_sparse_attn_splitk_opt_in_present(self):
+        root = Path(sm120.__file__).parent
+        tree = ast.parse((root / "dsv41_native_ops.py").read_text(encoding="utf-8"))
+        fn = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "sparse_attn_sm120_forward"
+        )
+        defaults = dict(
+            zip(
+                (arg.arg for arg in fn.args.kwonlyargs),
+                fn.args.kw_defaults,
+                strict=True,
+            )
+        )
+        self.assertIs(ast.literal_eval(defaults["use_splitk"]), False)
+        called = {
+            ast.unparse(node.func)
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Call)
+        }
+        self.assertTrue(
+            any(c.startswith("_sm120_sparse_attn_splitk_stage1[") for c in called)
+        )
+        self.assertTrue(
+            any(c.startswith("_sm120_sparse_attn_splitk_reduce[") for c in called)
+        )
+
 
 class LocalTop2Tests(unittest.TestCase):
     def test_splitv_local_top2_kernel_present_and_cache_bumped(self):

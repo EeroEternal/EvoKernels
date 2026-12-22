@@ -1665,7 +1665,7 @@ def indexer_select_topk_and_candidates_sm120(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_topk"])
 def _sm120_sparse_attn_splitk_stage1(
     q_ptr,
     kv_arena_ptr,
@@ -1713,23 +1713,24 @@ def _sm120_sparse_attn_splitk_stage1(
             other=-1,
         )
         valid_t = in_range & (slots >= 0)
-        safe_slots = tl.where(valid_t, slots, 0).to(tl.int64)
+        if tl.max(valid_t.to(tl.int32), axis=0) != 0:
+            safe_slots = tl.where(valid_t, slots, 0).to(tl.int64)
 
-        kv_tile = tl.load(
-            kv_arena_ptr + safe_slots[:, None] * HEAD_DIM + offs_d[None, :],
-            mask=valid_t[:, None],
-            other=0.0,
-        ).to(tl.bfloat16)
+            kv_tile = tl.load(
+                kv_arena_ptr + safe_slots[:, None] * HEAD_DIM + offs_d[None, :],
+                mask=valid_t[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
 
-        scores = tl.dot(q_tile, tl.trans(kv_tile)) * sm_scale
-        scores = tl.where(valid_t[None, :], scores, -1.0e30)
-        m_ij = tl.max(scores, axis=1)
-        m_new = tl.maximum(m_i, m_ij)
-        alpha = tl.exp(m_i - m_new)
-        p = tl.where(valid_t[None, :], tl.exp(scores - m_new[:, None]), 0.0)
-        l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv_tile)
-        m_i = m_new
+            scores = tl.dot(q_tile, tl.trans(kv_tile)) * sm_scale
+            scores = tl.where(valid_t[None, :], scores, -1.0e30)
+            m_ij = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(valid_t[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv_tile)
+            m_i = m_new
 
     p_idx = row * NUM_SPLITS + split_id
     tl.store(
@@ -1865,6 +1866,7 @@ def sparse_attn_sm120_forward(
     partial_m: torch.Tensor,
     partial_l: torch.Tensor,
     sm_scale: float,
+    use_splitk: bool = False,
 ) -> torch.Tensor:
     """SM120 unified SWA-128 + Sparse MLA TopK-512 attention with fused `attn_sink`."""
     rows, n_local_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
@@ -1872,8 +1874,43 @@ def sparse_attn_sm120_forward(
     if rows == 0:
         return out[:0]
 
-    # Use Split-K (`num_splits=8` for 640 slots, `4` for 128 slots) for low-batch decode/verify
-    # to saturate SM120's 170+ SMs; use single-stage FlashMLA for large prefill batches.
+    # Use fixed Split-K (`num_splits=8` for >=512 slots, `4` for >=128 slots) for low-batch
+    # decode/verify (`rows <= 64`) when enabled, preserving exact batch invariance across `1..64`.
+    if use_splitk and rows <= 64 and max_topk >= 128:
+        num_splits = 8 if max_topk >= 512 else 4
+        if (
+            rows * num_splits <= int(partial_acc.shape[0])
+            and rows * num_splits * n_local_heads <= int(partial_m.numel())
+            and rows * num_splits * n_local_heads <= int(partial_l.numel())
+        ):
+            _sm120_sparse_attn_splitk_stage1[(rows, num_splits)](
+                q,
+                kv_arena,
+                topk_idxs,
+                partial_acc,
+                partial_m,
+                partial_l,
+                max_topk=max_topk,
+                sm_scale=float(sm_scale),
+                N_LOCAL_HEADS=n_local_heads,
+                HEAD_DIM=head_dim,
+                NUM_SPLITS=num_splits,
+                BLOCK_K=32,
+                num_warps=4,
+            )
+            _sm120_sparse_attn_splitk_reduce[(rows, n_local_heads)](
+                partial_acc,
+                partial_m,
+                partial_l,
+                attn_sink_f32,
+                out,
+                N_LOCAL_HEADS=n_local_heads,
+                HEAD_DIM=head_dim,
+                NUM_SPLITS=num_splits,
+                num_warps=4,
+            )
+            return out
+
     _sm120_sparse_attn_single_stage[(rows,)](
         q,
         kv_arena,
