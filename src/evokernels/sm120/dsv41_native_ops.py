@@ -677,6 +677,51 @@ def _row_inv_rms_bf16_kernel(
     tl.store(inv_rms_out_ptr + row, tl.rsqrt(sq / float(dim) + eps))
 
 
+_MHC_PROJ_SPLITS = 32
+
+
+@triton.jit(do_not_specialize=["m"])
+def _mhc_proj_sq_tc_kernel(
+    x_ptr,
+    w_ptr,
+    mul_out_ptr,
+    sqr_out_ptr,
+    m,
+    k: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+    S: tl.constexpr,
+):
+    """Single-pass batch-invariant BF16 Tensor-Core mHC projection + sum-of-squares."""
+    i = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+    split = tl.program_id(1).to(tl.int64)
+    j = tl.arange(0, 32).to(tl.int64)
+    j_mask = j < 24
+    i_mask = i < m
+    acc = tl.zeros((BM, 32), dtype=tl.float32)
+    sq = tl.zeros((BM,), dtype=tl.float32)
+    k_slice = k // S
+    base_k = split * k_slice
+    for off in range(0, k_slice, BK):
+        r = base_k + off + tl.arange(0, BK).to(tl.int64)
+        a = tl.load(x_ptr + i[:, None] * k + r[None, :], mask=i_mask[:, None], other=0.0).to(
+            tl.bfloat16
+        )
+        af = a.to(tl.float32)
+        sq += tl.sum(af * af, axis=1)
+        b = tl.load(w_ptr + j[:, None] * k + r[None, :], mask=j_mask[:, None], other=0.0).to(
+            tl.bfloat16
+        )
+        acc = tl.dot(a, tl.trans(b), acc)
+    m64 = m.to(tl.int64)
+    tl.store(
+        mul_out_ptr + (split * m64 + i[:, None]) * 24 + j[None, :],
+        acc,
+        mask=i_mask[:, None] & j_mask[None, :],
+    )
+    tl.store(sqr_out_ptr + split * m64 + i, sq, mask=i_mask)
+
+
 def mhc_mixes_sinkhorn_sm120(
     h_stream: torch.Tensor,
     hc_fn_bf16: torch.Tensor,
@@ -688,16 +733,72 @@ def mhc_mixes_sinkhorn_sm120(
     comb_out: torch.Tensor,
     raw_proj_buf: torch.Tensor,
     inv_rms_buf: torch.Tensor,
+    mul_buf: torch.Tensor | None = None,
+    sqr_buf: torch.Tensor | None = None,
     norm_eps: float = 1.0e-20,
     hc_eps: float = 1.0e-6,
     sinkhorn_iters: int = 20,
 ) -> None:
-    """Compute 4-stream MHC `(pre, post, comb)` using SM120 cuBLAS + Triton Sinkhorn."""
+    """Compute 4-stream MHC `(pre, post, comb)` using batch-invariant SM120 TC + Sinkhorn."""
     rows = int(h_stream.shape[0])
     if rows == 0:
         return
     h_flat = h_stream.view(rows, -1)
     dim = int(h_flat.shape[1])
+    if (
+        dim == 20480
+        and hc_fn_bf16.shape == (24, 20480)
+        and h_flat.dtype == torch.bfloat16
+        and hc_fn_bf16.dtype == torch.bfloat16
+        and h_flat.is_contiguous()
+        and hc_fn_bf16.is_contiguous()
+    ):
+        from evokernels.sm120.shm_allreduce import get_host_mapped_allreduce_extension
+
+        splits = _MHC_PROJ_SPLITS
+        bm = 16 if rows < 512 else 32
+        need_mul = splits * rows * 24
+        need_sqr = splits * rows
+        if mul_buf is not None and mul_buf.numel() >= need_mul:
+            mul_v = mul_buf.view(-1)[:need_mul].view(splits, rows, 24)
+        else:
+            mul_v = torch.empty((splits, rows, 24), dtype=torch.float32, device=h_flat.device)
+        if sqr_buf is not None and sqr_buf.numel() >= need_sqr:
+            sqr_v = sqr_buf.view(-1)[:need_sqr].view(splits, rows)
+        else:
+            sqr_v = torch.empty((splits, rows), dtype=torch.float32, device=h_flat.device)
+        _mhc_proj_sq_tc_kernel[(triton.cdiv(rows, bm), splits)](
+            h_flat,
+            hc_fn_bf16,
+            mul_v,
+            sqr_v,
+            rows,
+            k=dim,
+            BM=bm,
+            BK=64,
+            S=splits,
+            num_warps=2,
+            num_stages=3,
+        )
+        ext = get_host_mapped_allreduce_extension()
+        ext.launch_mhc_sinkhorn_stats(
+            mul_v,
+            sqr_v,
+            hc_scale_f32,
+            hc_base_f32,
+            post_out[:rows],
+            comb_out[:rows],
+            pre_out[:rows],
+            dim,
+            float(norm_eps),
+            float(hc_eps),
+            float(hc_eps),
+            2.0,
+            int(sinkhorn_iters),
+            1,
+            torch.cuda.current_stream(h_flat.device).cuda_stream,
+        )
+        return
     _row_inv_rms_bf16_kernel[(rows,)](
         h_flat, inv_rms_buf[:rows], dim=dim, BLOCK_D=4096, eps=float(norm_eps), num_warps=8
     )
@@ -897,6 +998,84 @@ def mhc_post_sm120(
     return out
 
 
+def mhc_post_collapse_rmsnorm_sm120(
+    sub_out: torch.Tensor,
+    h_stream: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    pre_mix: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    post_only: bool = False,
+    norm_eps: float = 1.0e-20,
+) -> torch.Tensor | None:
+    """In-place fused 4-stream mHC post update + stream collapse + RMSNorm on SM120."""
+    rows = int(h_stream.shape[0])
+    if rows == 0:
+        return None if out is None else out[:0]
+    hc_mult = int(h_stream.shape[1])
+    hidden_dim = int(h_stream.shape[2])
+    if (
+        hc_mult == 4
+        and hidden_dim == 5120
+        and sub_out.dtype == torch.bfloat16
+        and h_stream.dtype == torch.bfloat16
+        and sub_out.is_contiguous()
+        and h_stream.is_contiguous()
+    ):
+        from evokernels.sm120.shm_allreduce import get_host_mapped_allreduce_extension
+
+        ext = get_host_mapped_allreduce_extension()
+        stream_handle = torch.cuda.current_stream(h_stream.device).cuda_stream
+        if post_only:
+            ext.launch_mhc_post_collapse_rmsnorm(
+                sub_out,
+                h_stream,
+                post_mix,
+                comb_mix,
+                post_mix,
+                sub_out,
+                sub_out,
+                sub_out,
+                float(norm_eps),
+                0,
+                1,
+                0,
+                0,
+                0,
+                stream_handle,
+            )
+            return None
+        assert pre_mix is not None and norm_weight is not None and out is not None
+        ext.launch_mhc_post_collapse_rmsnorm(
+            sub_out,
+            h_stream,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            out,
+            out,
+            float(norm_eps),
+            0,
+            0,
+            0,
+            0,
+            0,
+            stream_handle,
+        )
+        return out
+
+    h_tmp = torch.empty_like(h_stream)
+    mhc_post_sm120(sub_out, h_stream, post_mix, comb_mix, out=h_tmp)
+    h_stream.copy_(h_tmp)
+    if post_only:
+        return None
+    assert pre_mix is not None and norm_weight is not None and out is not None
+    return mhc_pre_rmsnorm_sm120(h_stream, pre_mix, norm_weight, out=out, norm_eps=norm_eps)
+
+
 # ---------------------------------------------------------------------------
 # 5. DeepSeek-V4.1 Router Top-K (`sqrtsoftplus` + `bias` + optional `bias_vl`)
 #    & Fused Shared-Expert Clamped SwiGLU
@@ -1047,7 +1226,8 @@ def dsv41_router_topk_sm120(
     num_experts = int(gate_weight_bf16.shape[0])
     if logits_buf is not None:
         logits = logits_buf[:rows]
-        stable_mm(x_norm, gate_weight_bf16, logits, 16)
+        router_splits = 8 if int(x_norm.shape[1]) % 512 == 0 else 16
+        stable_mm(x_norm, gate_weight_bf16, logits, router_splits)
     else:
         logits = F.linear(x_norm, gate_weight_bf16)
 
@@ -2252,29 +2432,66 @@ def update_prefill_compressor_ring(
     state[dest, ring_index[tail]] = projections[tail].unflatten(1, (2, state.shape[-1]))
 
 @triton.jit(do_not_specialize=["m"])
-def _stable_tile_dot(x,w,z,m,n:tl.constexpr,k:tl.constexpr,B:tl.constexpr,S:tl.constexpr):
-    i=tl.program_id(0)*16+tl.arange(0,16)
-    j=tl.program_id(1)*B+tl.arange(0,B)
-    split=tl.program_id(2)
-    acc=tl.full((16,B),0.0,tl.float32)
-    for off in range(0,k//S,64):
-        r=split*(k//S)+off+tl.arange(0,64)
-        a=tl.load(x+i[:,None]*k+r[None,:],mask=i[:,None]<m,other=0)
-        b=tl.load(w+j[:,None]*k+r[None,:],mask=j[:,None]<n,other=0)
-        acc=tl.dot(a,tl.trans(b),acc,input_precision='ieee')
-    tl.store(z+split*m*n+i[:,None]*n+j[None,:],acc,mask=(i[:,None]<m)&(j[None,:]<n))
+def _stable_tile_dot(
+    x,
+    w,
+    z,
+    m,
+    n: tl.constexpr,
+    k: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    S: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+    j = tl.program_id(1).to(tl.int64) * BN + tl.arange(0, BN).to(tl.int64)
+    split = tl.program_id(2).to(tl.int64)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    k_slice = k // S
+    base_k = split * k_slice
+    for off in range(0, k_slice, BK):
+        r = base_k + off + tl.arange(0, BK).to(tl.int64)
+        a = tl.load(x + i[:, None] * k + r[None, :], mask=i[:, None] < m, other=0)
+        b = tl.load(w + j[:, None] * k + r[None, :], mask=j[:, None] < n, other=0)
+        acc = tl.dot(a, tl.trans(b), acc)
+    m64 = m.to(tl.int64)
+    tl.store(
+        z + split * m64 * n + i[:, None] * n + j[None, :],
+        acc,
+        mask=(i[:, None] < m) & (j[None, :] < n),
+    )
+
+
 @triton.jit(do_not_specialize=["N"])
-def _stable_tile_reduce(x,y,N,S:tl.constexpr,ALIGN:tl.constexpr):
-    N = N * ALIGN
-    offs=tl.program_id(0)*32+tl.arange(0,32)
-    r=tl.arange(0,S)
-    vals=tl.load(x+r[:,None]*N+offs[None,:],mask=offs[None,:]<N,other=0.)
-    tl.store(y+offs,tl.sum(vals,axis=0),mask=offs<N)
-def stable_mm(x,w,y,S,B=32):
-    m,k=x.shape
-    n=w.shape[0]
-    assert k%(64*S)==0 and x.is_contiguous() and w.is_contiguous() and y.is_contiguous()
-    scratch=torch.empty(S,m,n,dtype=torch.float32,device=x.device)
-    _stable_tile_dot[(triton.cdiv(m,16),triton.cdiv(n,B),S)](x,w,scratch,m,n,k,B,S,num_warps=2,num_stages=3)
-    _stable_tile_reduce[(triton.cdiv(m*n,32),)](scratch,y,m,S,n,num_warps=1)
+def _stable_tile_reduce(
+    x,
+    y,
+    N,
+    S: tl.constexpr,
+    ALIGN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tot = N.to(tl.int64) * ALIGN
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    r = tl.arange(0, S).to(tl.int64)
+    vals = tl.load(x + r[:, None] * tot + offs[None, :], mask=offs[None, :] < tot, other=0.0)
+    tl.store(y + offs, tl.sum(vals, axis=0), mask=offs < tot)
+
+
+def stable_mm(x, w, y, S, B=32):
+    m, k = x.shape
+    n = w.shape[0]
+    assert k % (64 * S) == 0 and x.is_contiguous() and w.is_contiguous() and y.is_contiguous()
+    use_large_tile = m >= 512 and n >= 64
+    bm = 64 if use_large_tile else 16
+    bn = 64 if use_large_tile else B
+    warps = 4 if use_large_tile else 2
+    scratch = torch.empty(S, m, n, dtype=torch.float32, device=x.device)
+    _stable_tile_dot[(triton.cdiv(m, bm), triton.cdiv(n, bn), S)](
+        x, w, scratch, m, n, k, bm, bn, 64, S, num_warps=warps, num_stages=3
+    )
+    _stable_tile_reduce[(triton.cdiv(m * n, 256),)](
+        scratch, y, m, S, n, 256, num_warps=4
+    )
     return y

@@ -156,6 +156,20 @@ class ReservedSlotTests(unittest.TestCase):
             any(c.startswith("_sm120_sparse_attn_splitk_reduce[") for c in called)
         )
 
+    def test_fused_mhc_and_tc_stable_mm_present(self):
+        root = Path(sm120.__file__).parent
+        src = (root / "dsv41_native_ops.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        defs = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        self.assertIn("_mhc_proj_sq_tc_kernel", defs)
+        self.assertIn("mhc_post_collapse_rmsnorm_sm120", defs)
+        dot_src = ast.get_source_segment(src, defs["_stable_tile_dot"]) or ""
+        self.assertNotIn("ieee", dot_src)
+
 
 class LocalTop2Tests(unittest.TestCase):
     def test_splitv_local_top2_kernel_present_and_cache_bumped(self):
