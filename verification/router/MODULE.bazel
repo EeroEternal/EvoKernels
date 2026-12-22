@@ -1,0 +1,2 @@
+module(name = "xe_router")
+bazel_dep(name = "rattle")

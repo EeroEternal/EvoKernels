@@ -1,0 +1,72 @@
+// 64 routes. Each ballot counts experts exceeding one of four thresholds.
+#[total]
+pub fn tiles(n: u32) -> u32
+    requires { n ≤ 64 }
+    ensures rounded { result ≡ (n + 15) / 16 }
+    ensures capacity { n ≤ result * 16 }
+    ensures budget { result ≤ n }
+{
+    let a = if n > 0 { 1 } else { 0 };
+    let b = if n > 16 { 1 } else { 0 };
+    let c = if n > 32 { 1 } else { 0 };
+    let d = if n > 48 { 1 } else { 0 };
+    a + b + c + d
+}
+
+#[total]
+pub fn slot(base: u32, rank: u32) -> u32
+    requires { base + rank < 64 }
+    ensures exact { result ≡ base * 16 + rank }
+    ensures bound { result < 1024 }
+{
+    base * 16 + rank
+}
+
+#[total]
+pub fn in_group(base: u32, n: u32, rank: u32) -> u32
+    requires { base + n ≤ 64 }
+    requires { rank < n }
+    ensures lower { base * 16 ≤ result }
+    ensures upper { result < (base + (n + 15) / 16) * 16 }
+    ensures bound { result < 1024 }
+{
+    let count = tiles(n);
+    let dst = slot(base, rank);
+    assert!(dst < (base + count) * 16);
+    dst
+}
+
+#[total]
+pub fn distinct(base: u32, n: u32, i: u32, next: u32, j: u32) -> bool
+    requires { base + n ≤ 64 }
+    requires { i < n }
+    requires { base + (n + 15) / 16 ≤ next }
+    requires { next + j < 64 }
+    ensures { result ≡ true }
+{
+    in_group(base, n, i) < slot(next, j)
+}
+
+// ZeroLang samples
+#[total]
+pub fn samples() {
+    assert!(slot(0, 0) == 0);
+    assert!(slot(63, 0) == 1008);
+    assert!(slot(0, 1) == 1);
+    assert!(slot(62, 1) == 993);
+    assert!(slot(0, 7) == 7);
+    assert!(slot(56, 7) == 903);
+    assert!(slot(0, 15) == 15);
+    assert!(slot(48, 15) == 783);
+    assert!(slot(0, 16) == 16);
+    assert!(slot(47, 16) == 768);
+    assert!(slot(0, 31) == 31);
+    assert!(slot(32, 31) == 543);
+    assert!(slot(0, 32) == 32);
+    assert!(slot(31, 32) == 528);
+    assert!(slot(0, 47) == 47);
+    assert!(slot(16, 47) == 303);
+    assert!(slot(0, 48) == 48);
+    assert!(slot(15, 48) == 288);
+    assert!(slot(0, 63) == 63);
+}

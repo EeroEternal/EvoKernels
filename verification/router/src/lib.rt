@@ -1,0 +1,56 @@
+// bits is a nonnegative FP32 encoding from +0 through 1.
+#[total]
+pub fn key(bits: u64, expert: u64) -> u64
+    requires { bits ≤ 1065353216 }
+    requires { expert < 256 }
+    ensures positive { 0 < result }
+    ensures exact { result + expert ≡ bits * 256 + 256 }
+    ensures fits { result < 274877906944 }
+    ensures decode { (result - 1) / 256 ≡ bits }
+    ensures index { (result - 1) % 256 + expert ≡ 255 }
+{
+    bits * 256 + (256 - expert)
+}
+
+#[total]
+pub fn ahead(a: u64, x: u64, b: u64, y: u64) -> bool
+    requires { a ≤ 1065353216 }
+    requires { b ≤ 1065353216 }
+    requires { x < 256 }
+    requires { y < 256 }
+    ensures larger { b < a → result ≡ true }
+    ensures smaller { a < b → result ≡ false }
+    ensures tie { a ≡ b → x < y → result ≡ true }
+    ensures later { a ≡ b → y ≤ x → result ≡ false }
+{
+    key(a, x) > key(b, y)
+}
+
+// ZeroLang samples
+#[total]
+pub fn samples() {
+    assert!(key(0, 0) == 256);
+    assert!(key(0, 1) == 255);
+    assert!(key(0, 127) == 129);
+    assert!(key(0, 255) == 1);
+    assert!(key(1, 0) == 512);
+    assert!(key(1, 1) == 511);
+    assert!(key(1, 127) == 385);
+    assert!(key(1, 255) == 257);
+    assert!(key(8388608, 0) == 2147483904);
+    assert!(key(8388608, 1) == 2147483903);
+    assert!(key(8388608, 127) == 2147483777);
+    assert!(key(8388608, 255) == 2147483649);
+    assert!(key(1048576000, 0) == 268435456256);
+    assert!(key(1048576000, 1) == 268435456255);
+    assert!(key(1048576000, 127) == 268435456129);
+    assert!(key(1048576000, 255) == 268435456001);
+    assert!(key(1065353215, 0) == 272730423296);
+    assert!(key(1065353215, 1) == 272730423295);
+    assert!(key(1065353215, 127) == 272730423169);
+    assert!(key(1065353215, 255) == 272730423041);
+    assert!(key(1065353216, 0) == 272730423552);
+    assert!(key(1065353216, 1) == 272730423551);
+    assert!(key(1065353216, 127) == 272730423425);
+    assert!(key(1065353216, 255) == 272730423297);
+}
