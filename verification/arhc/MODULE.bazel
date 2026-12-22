@@ -1,0 +1,2 @@
+module(name = "arhc")
+bazel_dep(name = "rattle")
