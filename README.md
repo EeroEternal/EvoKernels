@@ -26,7 +26,7 @@ Build with `uv build --wheel`. Install the wheel into an offline GPU runtime
 that already contains compatible CUDA, PyTorch and FlashInfer builds.
 
 ```sh
-python -m pip install --no-index --no-deps dist/evokernels-0.2.5-py3-none-any.whl
+python -m pip install --no-index --no-deps dist/evokernels-0.2.6-py3-none-any.whl
 ```
 
 Bind once at startup. Pass BF16 activations and existing prepacked weights.
@@ -76,6 +76,10 @@ test coverage and the unresolved GDN accuracy gate.
 Evolith projects reviewed kernel edits into the candidate wheel before
 measurement. Correctness, independent measurements and admission remain
 in the coordinator. Running services require a separate deployment decision.
+
+For planned multi-backend onboarding (`sm90`, `sm100`, `dcu`, `ascend`, `sail`),
+see [docs/multi-backend-layout.md](docs/multi-backend-layout.md) and
+`evokernels.BACKEND_LAYOUTS` / `evokernels.installed_backends()`.
 
 ## SM120 row order in compressed AllReduce
 
