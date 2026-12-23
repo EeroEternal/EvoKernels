@@ -179,6 +179,32 @@ class ReservedSlotTests(unittest.TestCase):
         self.assertIn("rows <= 16", cu_src)
         self.assertIn("Pack128Bf16 b0{pre_b0}", cu_src)
 
+    def test_fp8_candidate_indexed_lightning_indexer_present(self):
+        root = Path(sm120.__file__).parent
+        src = (root / "dsv41_native_ops.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        defs = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        for name in (
+            "_fused_indexer_k_norm_rope_fp8_store_kernel",
+            "fused_indexer_k_norm_rope_fp8_store_sm120",
+            "_fused_indexer_q_rope_fp8_scale_kernel",
+            "fused_indexer_q_rope_fp8_scale_sm120",
+            "_indexer_paged_score_fp8_sm120_kernel",
+            "_indexer_paged_score_fp8_cand_sm120_kernel",
+            "indexer_paged_score_fp8_sm120",
+        ):
+            self.assertIn(name, defs)
+        sel_fn = defs["indexer_select_topk_and_candidates_sm120"]
+        kw_names = {arg.arg for arg in sel_fn.args.kwonlyargs}
+        self.assertTrue(
+            {"blk_max", "cand_blk_ids", "return_cand_blk_ids", "cand_blk_ids_out"}
+            <= kw_names
+        )
+
 
 class LocalTop2Tests(unittest.TestCase):
     def test_splitv_local_top2_kernel_present_and_cache_bumped(self):
