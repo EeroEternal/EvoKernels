@@ -54,7 +54,7 @@ if __name__ == "__main__":
     torch.manual_seed(219)
     with torch.cuda.stream(torch.cuda.Stream()):
         for inject in (True, False):
-            for rows in (7, 8, 9):
+            for rows in (1, 2, 3, 4, 7, 8, 9, 16, 32, 64):
                 check(rows, inject)
             check(8, inject, padded=True)
     print("HC mix bitwise checks passed")

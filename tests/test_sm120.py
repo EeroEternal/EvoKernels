@@ -215,3 +215,20 @@ class LocalTop2Tests(unittest.TestCase):
         self.assertIn("local_top2_bf16_reduce_splits_kernel", cu)
         self.assertIn("cudaStreamIsCapturing", cu)
         self.assertIn("evokernels_qwen35_ops_sm120_v24_ext", py)
+
+    def test_qwen4_generalized_hc_and_projection_kernels_present(self):
+        root = Path(sm120.__file__).parent
+        tree = ast.parse((root / "qwen4_ops.py").read_text(encoding="utf-8"))
+        defs = {
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        for name in (
+            "_qwen4_projection_kernel",
+            "_hc_down_gemv_260cta_kernel",
+            "_hc_down_splitk_kernel",
+            "_hc_down_splitk_reduce_silu_kernel",
+            "_hc_fused_up_kernel",
+        ):
+            self.assertIn(name, defs)
