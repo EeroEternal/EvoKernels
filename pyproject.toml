@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "evokernels"
-version = "0.2.7"
+version = "0.2.8"
 description = "Inference kernel adapters for Evolith and XEngine"
 readme = "README.md"
 license-files = ["LICENSE"]
