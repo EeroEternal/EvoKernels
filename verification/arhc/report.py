@@ -4,7 +4,7 @@ import json
 import statistics
 from pathlib import Path
 
-for label in ("base", "static", "early", "rebuild"):
+for label in ("base", "static", "early", "rebuild", "static-0210"):
     status, *lines = Path(label + ".log").read_text().splitlines()
     assert status == "bit differences [[0, 0], [0, 0], [0, 0], [0, 0]]"
     cases = [json.loads(line) for line in lines]

@@ -12,12 +12,13 @@ The CUDA generator pins the full upstream file by digest. The static variant fet
 
 ## Synthetic evidence
 
-The following measurements used 0.2.7 and have not been repeated on 0.2.10.
+Only the first row uses 0.2.10. The remaining rows are historical 0.2.7 measurements.
 
 Eight RTX 6000D GPUs. Each row compares to the original two kernels in the same run. Median microseconds per graph replay across 12 alternating rounds, each with 80 replays after warm-up. Each sample uses the slowest rank. The final column gives the number of paired wins for group 4.
 
 | Variant | Inputs | Reference | Group 1 | Group 2 | Group 4 | Wins |
 |---|---:|---:|---:|---:|---:|---:|
+| static 0.2.10 (static-0210.log) | 128 | 16.3866 | 16.9882 | 16.3998 | 15.8366 | 12/12 |
 | original (base.log) | 32 | 16.4004 | 17.1686 | 16.4884 | 16.1182 | 12/12 |
 | static | 32 | 16.4638 | 17.1044 | 16.4260 | 16.0152 | 12/12 |
 | early | 128 | 16.4130 | 16.6690 | 16.3862 | 16.2956 | 12/12 |
