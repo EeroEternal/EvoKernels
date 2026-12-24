@@ -48,3 +48,34 @@ disposable copy and rebuild. The alignment contract must fail.
 The pins detect source changes. The correspondence from Triton to Rattle
 is manually reviewed. This does not prove compiled GPU code, floating-point
 results, buffer lifetimes, disjoint caller allocations or launch ordering.
+
+## Replaying with cached Rust dependencies
+
+Bazel resolves its own Rust toolchain. An installed system rustc alone
+does not satisfy the dependency. Use the same Rattle checkout and Bazel
+version as the prepared builder. On a connected builder, populate the
+repository cache by building the target once. Keep the cache and any
+local distribution archives available to the reviewer. On Linux x86-64
+the tested archive set included rustc, rust-std, cargo, rustfmt and
+clippy 1.98.0 for x86_64-unknown-linux-gnu.
+
+From this directory, check dependency resolution in a new workspace
+with a populated repository cache and a directory of Bazel downloads.
+Set BAZEL_DIST to the absolute path of that directory. If using a
+separate cache, also pass --repository_cache=/path/to/cache to both
+commands.
+
+```sh
+bazel build --nobuild --repository_disable_download \
+  --distdir="${BAZEL_DIST:?}" --override_module=rattle="${RATTLE_ROOT:?}" //:hcs
+./verify.sh --repository_disable_download --distdir="$BAZEL_DIST"
+```
+
+The first command only analyzes the target. The second runs the checks
+and builds the proof. A missing archive or registry entry requires
+preparing the cache on a connected builder. In a workspace where Bazel
+already materialized all external repositories, you can additionally
+pass `--nofetch` to the second command. A cached build can reuse earlier
+proof results. To force a fresh theorem check, copy BUILD.bazel, src
+and proofs into a new subdirectory such as replay and build
+`//replay:hcs` with the same Bazel options and `--subcommands`.
