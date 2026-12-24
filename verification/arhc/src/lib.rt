@@ -1,0 +1,56 @@
+#![targets("x86_64-linux")]
+// TP8 decode, eight rows and eight CTAs. A uint4 holds eight BF16 values.
+#[total]
+pub fn sub(block: u32, thread: u32) -> u32
+    requires { block < 8 }
+    requires { thread < 256 }
+    ensures lower { 2048 * block / 8 ≤ result }
+    ensures upper { result < 2048 * (block + 1) / 8 }
+    ensures once { 2048 * (block + 1) / 8 ≤ result + 256 }
+    ensures row { result / 256 ≡ block }
+{
+    block * 256 + thread
+}
+
+#[total]
+pub fn offset(row: u32, branch: u32, thread: u32) -> u32
+    requires { row < 8 }
+    requires { branch < 4 }
+    requires { thread < 256 }
+    ensures bound { result < 8192 }
+    ensures row_id { result / 1024 ≡ row }
+    ensures branch_id { result / 256 % 4 ≡ branch }
+    ensures local { result % 256 ≡ thread }
+{
+    (row * 4 + branch) * 256 + thread
+}
+
+#[total]
+pub fn cover(pack: u32) -> u32
+    requires { pack < 8192 }
+    ensures exact { result ≡ pack }
+{
+    offset(pack / 1024, pack / 256 % 4, pack % 256)
+}
+
+// In the BFP path, each packet produces two adjacent uint4 packs.
+// 2048 vectors, shift 7, grid 8. Exactly 128 producer lanes per CTA.
+#[total]
+pub fn packet(block: u32, producer: u32) -> u32
+    requires { block < 8 }
+    requires { producer < 128 }
+    ensures base { result * 2 ≡ block * 256 + producer * 2 }
+    ensures in_range { result * 2 + 1 < (block + 1) * 256 }
+    ensures producer_id { result % 128 ≡ producer }
+{
+    (2048 / 128 * block / 8 * 128) / 2 + producer
+}
+
+#[total]
+pub fn readback(block: u32, thread: u32) -> u32
+    requires { block < 8 }
+    requires { thread < 256 }
+    ensures same { result ≡ block * 256 + thread }
+{
+    packet(block, thread / 2) * 2 + thread % 2
+}
