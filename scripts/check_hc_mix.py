@@ -159,6 +159,56 @@ def check(rows: int, inject: bool, padded: bool = False) -> None:
         assert torch.equal(ref_up_stage.view(torch.int16), result.view(torch.int16))
 
 
+def check_buffer_layout(rows: int, *, offset: int, width: int, inject: bool = True) -> None:
+    """Replay against a contiguous control and check untouched storage around views."""
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+
+    h, down, up = rand(rows, 8192), rand(260 if inject else 256, 8192), rand(8192, 256)
+    storage = rand(rows, 520)
+    di = storage[:, ::2]
+    scratch_storage = rand(offset + rows * width + 1)
+    scratch = scratch_storage[offset:-1].view(rows, width)
+    assert scratch.is_contiguous() and scratch.storage_offset() == offset
+
+    def buffers():
+        return rand(rows, 256), rand(rows, 2048), rand(rows, 4) if inject else None
+
+    ref, actual = buffers(), buffers()
+    ref_di, ref_scratch = rand(rows, 260), rand(rows, 8192)
+    if rows > 64 and offset:
+        # Outside Split-K, scratch becomes the cuBLAS output. Match its alignment
+        # in both arms so this comparison isolates the down buffer's column stride.
+        ref_scratch = rand(offset + rows * width)[offset:].view(rows, width)
+
+    def run() -> None:
+        for d, buf, (low, mixed, inj) in (
+            (ref_di, ref_scratch, ref),
+            (di, scratch, actual),
+        ):
+            hc_mix_from_normed(
+                h, down, up, down_inj_buf=d, low_buf=low, up_buf=buf, mixed_out=mixed, inj_out=inj
+            )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+        run()
+    for _ in range(2):
+        h.normal_()
+        storage.fill_(17)
+        scratch_storage.fill_(23)
+        graph.replay()
+        for expected, result in zip(ref, actual):
+            if expected is not None:
+                assert result is not None
+                assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+        if inject:
+            assert torch.equal(di[:, 256:].view(torch.int16), ref_di[:, 256:].view(torch.int16))
+        assert torch.all(storage[:, 1::2] == 17)
+        assert torch.all(scratch_storage[:offset] == 23) and scratch_storage[-1] == 23
+
+
 if __name__ == "__main__":
     torch.manual_seed(219)
     with torch.cuda.stream(torch.cuda.Stream()):
@@ -167,4 +217,11 @@ if __name__ == "__main__":
                 check_exact_dyadic(rows, inject)
                 check(rows, inject)
             check(8, inject, padded=True)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        # GEMV, Split-K and the matmul fallback all consume the strided view.
+        for rows in (1, 4, 8, 65):
+            check_buffer_layout(rows, offset=1, width=8192)
+        check_buffer_layout(65, offset=0, width=8192)
+        check_buffer_layout(7, offset=0, width=8193)
+        check_buffer_layout(7, offset=1, width=8193, inject=False)
     print("HC mix independent full-chain and bitwise checks passed")
