@@ -1,0 +1,2 @@
+module(name = "hcs")
+bazel_dep(name = "rattle")
