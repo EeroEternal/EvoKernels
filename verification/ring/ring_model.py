@@ -50,18 +50,20 @@ if __name__ == "__main__":
     print(
         "PASS two-slot model; one slot and overlapping launches lack the required ordering"
     )
-    lines = Path("ring.log").read_text().splitlines()
-    assert len(lines) == 10
-    for i, line in enumerate(lines):
-        if i % 5 == 0:
-            assert line == "PASS mixed shapes 32 steps " + str([0] * 8)
-            continue
-        r = json.loads(line)
-        assert r["rows"] == (81, 296, 641, 1337)[i % 5 - 1]
-        pairs = r["samples"]
-        assert len(pairs) == 12 and all(a > 0 and b > 0 for a, b in pairs)
-        a, b = map(median, zip(*pairs))
-        assert (a, b) == (r["base"], r["candidate"])
-        assert sum(y < x for x, y in pairs) == r["wins"]
-        assert round(100 * (b / a - 1), 3) == r["pct"]
-        print(r["rows"], r["pct"], r["wins"])
+    for filename in ("ring.log", "ring-0210.log"):
+        print(filename)
+        lines = Path(filename).read_text().splitlines()
+        assert len(lines) == 10
+        for i, line in enumerate(lines):
+            if i % 5 == 0:
+                assert line == "PASS mixed shapes 32 steps " + str([0] * 8)
+                continue
+            r = json.loads(line)
+            assert r["rows"] == (81, 296, 641, 1337)[i % 5 - 1]
+            pairs = r["samples"]
+            assert len(pairs) == 12 and all(a > 0 and b > 0 for a, b in pairs)
+            a, b = map(median, zip(*pairs))
+            assert (a, b) == (r["base"], r["candidate"])
+            assert sum(y < x for x, y in pairs) == r["wins"]
+            assert round(100 * (b / a - 1), 3) == r["pct"]
+            print(r["rows"], r["pct"], r["wins"])

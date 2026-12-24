@@ -30,7 +30,7 @@ those upstream edits outside the modified protocol.
 
 ## Replay
 
-From this directory, set ZERO_ROOT to a ZeroLang checkout (tested with 0.13.0), RATTLE_ROOT to the Rattle Bazel module, and run the following on Linux x86-64 with Node, Python and Bazel 9.3.1. The host checks also recompute the medians and win counts from ring.log.
+From this directory, set ZERO_ROOT to a ZeroLang checkout (tested with 0.13.0), RATTLE_ROOT to the Rattle Bazel module, and run the following on Linux x86-64 with Node, Python and Bazel 9.3.1. The host checks also recompute the medians and win counts from ring.log and ring-0210.log.
 
 ```bash
 ./verify.sh
@@ -42,7 +42,20 @@ Run the GPU experiment only inside an offline test container with a CUDA develop
 ./gpu.sh
 ```
 
-The script builds two template instantiations in a private extension cache. Separate channel objects capture reference and candidate graphs. The second process group reverses channel allocation. For each process group we vary input values and row counts over 32 steps, delay a rotating rank, and compare every output as BF16 bits. Independent timing rotates A/B order, discards two warm-up pairs, and records 12 pairs of 40 graph replays per shape. Each sample uses the slowest of eight ranks. The historical 0.2.7 measurements below have not been repeated on 0.2.10. Values below are median microseconds per collective on eight RTX 6000D GPUs.
+The script builds two template instantiations in a private extension cache. Separate channel objects capture reference and candidate graphs. The second process group reverses channel allocation. For each process group we vary input values and row counts over 32 steps, delay a rotating rank, and compare every output as BF16 bits. Independent timing rotates A/B order, discards two warm-up pairs, and records 12 pairs of 40 graph replays per shape. Each sample uses the slowest of eight ranks. Values below are median microseconds per collective on eight RTX 6000D GPUs.
+
+### 0.2.10 replay (ring-0210.log)
+
+Both 32-step runs were bitwise exact across all eight ranks. The candidate won all 12 pairs for each shape in each channel order.
+
+| Rows | A | B | Change | A reversed | B reversed | Change |
+|---:|---:|---:|---:|---:|---:|---:|
+| 81 | 35.28 | 33.18 | -5.950% | 35.20 | 33.59 | -4.578% |
+| 296 | 66.68 | 64.81 | -2.809% | 66.50 | 64.83 | -2.503% |
+| 641 | 105.50 | 103.73 | -1.674% | 105.51 | 103.69 | -1.723% |
+| 1337 | 196.06 | 194.24 | -0.927% | 196.03 | 194.28 | -0.895% |
+
+### Historical 0.2.7 replay (ring.log)
 
 | Rows | A | B | Change | A reversed | B reversed | Change |
 |---:|---:|---:|---:|---:|---:|---:|
