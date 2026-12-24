@@ -1,6 +1,6 @@
 # TP8 stable BFP ring reuse experiment
 
-Can a dedicated mode-3 channel reuse its PXB buffers without exchanging a separate completion flag for every peer? This directory contains a synthetic experiment for EvoKernels 0.2.7 at 4d131d6. The optional overlay lives in a temporary source copy. The installed package and default dispatch are unchanged.
+Can a dedicated mode-3 channel reuse its PXB buffers without exchanging a separate completion flag for every peer? This directory contains a synthetic experiment for EvoKernels 0.2.10 at bc90874. The optional overlay lives in a temporary source copy. The installed package and default dispatch are unchanged.
 
 ## Ordering argument
 
@@ -21,6 +21,13 @@ Whole-kernel serialization is important when a different CTA covers a given addr
 - The Python partial-order model checks four steps. It assumes each represented exchange supplies its stated dependencies. Removing serialization or using only one slot loses the reuse guarantee. Removing either early exchange invalidates the two-phase argument. This is a check of sufficient conditions, not a demonstration of a GPU race.
 - The source overlay checks the complete CUDA file digest before specializing only the completion wait and final notification in the experimental path. The topology model is hand-authored. There is no compiler-equivalence, liveness, failure-recovery or GPU memory-model proof here.
 
+## Source revision
+
+The host check regenerates the CUDA overlay in a temporary directory before
+running the model checks. The source pin covers the entire 0.2.10 translation
+unit. The changes since 0.2.7 are in the MHC path. The ring overlay retains
+those upstream edits outside the modified protocol.
+
 ## Replay
 
 From this directory, set ZERO_ROOT to a ZeroLang checkout (tested with 0.13.0), RATTLE_ROOT to the Rattle Bazel module, and run the following on Linux x86-64 with Node, Python and Bazel 9.3.1. The host checks also recompute the medians and win counts from ring.log.
@@ -35,7 +42,7 @@ Run the GPU experiment only inside an offline test container with a CUDA develop
 ./gpu.sh
 ```
 
-The script builds two template instantiations in a private extension cache. Separate channel objects capture reference and candidate graphs. The second process group reverses channel allocation. For each process group we vary input values and row counts over 32 steps, delay a rotating rank, and compare every output as BF16 bits. Independent timing rotates A/B order, discards two warm-up pairs, and records 12 pairs of 40 graph replays per shape. Each sample uses the slowest of eight ranks. Values below are median microseconds per collective on eight RTX 6000D GPUs.
+The script builds two template instantiations in a private extension cache. Separate channel objects capture reference and candidate graphs. The second process group reverses channel allocation. For each process group we vary input values and row counts over 32 steps, delay a rotating rank, and compare every output as BF16 bits. Independent timing rotates A/B order, discards two warm-up pairs, and records 12 pairs of 40 graph replays per shape. Each sample uses the slowest of eight ranks. The historical 0.2.7 measurements below have not been repeated on 0.2.10. Values below are median microseconds per collective on eight RTX 6000D GPUs.
 
 | Rows | A | B | Change | A reversed | B reversed | Change |
 |---:|---:|---:|---:|---:|---:|---:|
