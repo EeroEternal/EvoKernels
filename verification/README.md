@@ -74,3 +74,8 @@ any digest or compiler version.
 Negative controls recompile edited kernels and check for expected failures.
 The rounding control mutates PTX text directly. Neither the model nor
 the digest checks verify dispatch, the whole wheel, SASS or performance.
+
+## Qwen4 HC Split-K scratch
+
+The separate [HC checks](hc_splitk/README.md) cover index arithmetic,
+alignment and capacity in the 0.2.10 down projection.

@@ -1,0 +1,113 @@
+#![targets("x86_64-linux")]
+// BF16 storage offset. Only its parity is needed for the FP32 view.
+#[total]
+pub fn start(offset: u64) -> u64
+    requires { offset < 9223372036854775808 }
+    ensures skip { result < 2 }
+    ensures parity { result ≡ offset % 2 }
+    ensures aligned { (offset + result) % 2 ≡ 0 }
+{
+    offset % 2
+}
+
+#[total]
+pub fn plane(m: u32, sk: u32, row: u32) -> u32
+    requires { 4 ≤ m }
+    requires { m ≤ 64 }
+    requires { sk < 8 }
+    requires { row < m }
+    ensures lower { sk * m ≤ result }
+    ensures upper { result < (sk + 1) * m }
+    ensures bound { result < 8 * m }
+    ensures exact { result ≡ sk * m + row }
+{
+    sk * m + row
+}
+
+#[total]
+pub fn index(m: u32, sk: u32, row: u32, n: u32, c: u32, pad: u32) -> u32
+    requires { 4 ≤ m }
+    requires { m ≤ 64 }
+    requires { sk < 8 }
+    requires { row < m }
+    requires { 256 ≤ n }
+    requires { n ≤ 260 }
+    requires { c < n }
+    requires { pad < 2 }
+    ensures exact { result ≡ (sk * m + row) * n + c }
+    ensures lower { (sk * m + row) * n ≤ result }
+    ensures upper { result < (sk * m + row + 1) * n }
+    ensures within { result < 8 * m * n }
+    ensures pair { pad + 2 * result + 1 < pad + 2 * 8 * m * n }
+    ensures capacity { pad + 2 * 8 * m * n ≤ 8192 * m }
+{
+    plane(m, sk, row) * n + c
+}
+
+#[total]
+pub fn injection(m: u32, sk: u32, row: u32, lane: u32, pad: u32) -> u32
+    requires { 4 ≤ m }
+    requires { m ≤ 64 }
+    requires { sk < 8 }
+    requires { row < m }
+    requires { lane < 4 }
+    requires { pad < 2 }
+    ensures same { result ≡ (sk * m + row) * 260 + 256 + lane }
+{
+    index(m, sk, row, 260, 256 + lane, pad)
+}
+
+#[total]
+pub fn k_lane(sk: u32, step: u32, lane: u32) -> u32
+    requires { sk < 8 }
+    requires { step < 8 }
+    requires { lane < 128 }
+    ensures bound { result < 8192 }
+    ensures split { result / 1024 ≡ sk }
+    ensures block { result / 128 % 8 ≡ step }
+    ensures local { result % 128 ≡ lane }
+{
+    sk * (8192 / 8) + step * 128 + lane
+}
+
+// Exclusive BF16 end, relative to the start of the contiguous slice.
+#[total]
+pub fn end(m: u32, sk: u32, row: u32, n: u32, c: u32, offset: u64) -> u64
+    requires { 4 ≤ m }
+    requires { m ≤ 64 }
+    requires { sk < 8 }
+    requires { row < m }
+    requires { 256 ≤ n }
+    requires { n ≤ 260 }
+    requires { c < n }
+    requires { offset < 9223372036854775808 }
+    ensures exact { result ≡ offset % 2 + 2 * ((sk * m + row) * n + c + 1) }
+    ensures aligned { (offset + result) % 2 ≡ 0 }
+    ensures fits { result ≤ 8192 * m }
+{
+    let pad = start(offset);
+    let pos = index(m, sk, row, n, c, pad as u32);
+    pad + 2 * ((pos as u64) + 1)
+}
+
+// Distinct live writer coordinates cannot alias in a fixed layout.
+#[total]
+pub fn unique(m: u32, n: u32, sk: u32, row: u32, c: u32, s: u32, r: u32, col: u32) -> u32
+    requires { 4 ≤ m }
+    requires { m ≤ 64 }
+    requires { 256 ≤ n }
+    requires { n ≤ 260 }
+    requires { sk < 8 }
+    requires { row < m }
+    requires { c < n }
+    requires { s < 8 }
+    requires { r < m }
+    requires { col < n }
+    ensures split { result ≡ (s * m + r) * n + col → sk ≡ s }
+    ensures same_row { result ≡ (s * m + r) * n + col → row ≡ r }
+    ensures same_col { result ≡ (s * m + r) * n + col → c ≡ col }
+{
+    prove! { (sk * m + row) * n + c ≡ (s * m + r) * n + col → sk * m + row ≡ s * m + r };
+    prove! { sk * m + row ≡ s * m + r → sk ≡ s };
+    index(m, sk, row, n, c, 0)
+}
