@@ -12,6 +12,8 @@ The CUDA generator pins the full upstream file by digest. The static variant fet
 
 ## Synthetic evidence
 
+The following measurements used 0.2.7 and have not been repeated on 0.2.10.
+
 Eight RTX 6000D GPUs. Each row compares to the original two kernels in the same run. Median microseconds per graph replay across 12 alternating rounds, each with 80 replays after warm-up. Each sample uses the slowest rank. The final column gives the number of paired wins for group 4.
 
 | Variant | Inputs | Reference | Group 1 | Group 2 | Group 4 | Wins |
@@ -22,6 +24,13 @@ Eight RTX 6000D GPUs. Each row compares to the original two kernels in the same 
 | static (clean rebuild) | 128 | 16.4134 | 17.0450 | 16.4004 | 15.9400 | 12/12 |
 
 All three group sizes in each run matched the reference bitwise for updated hyper and normalization output. The harness varies rank-local inputs, injection logits, weights and residuals. Each comparison starts from the same initial hyper. This is a synthetic measurement, separate from workload admission.
+
+## Source revision
+
+The host check regenerates the CUDA overlay in a temporary directory before
+running the model checks. The source pin covers the entire 0.2.10 translation
+unit. The changes since 0.2.7 are in the MHC path. The static fusion output
+is byte-identical to the one generated from 0.2.7.
 
 ## Replay and limits
 

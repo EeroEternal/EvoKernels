@@ -7,7 +7,7 @@ from pathlib import Path
 src = Path(sys.argv[1]).read_bytes()
 assert (
     hashlib.sha256(src).hexdigest()
-    == "26c212d99446d696a5bc574a634bdfa7bdc3d168a92d88c346417b973be88f74"
+    == "dd353e9cbb26445dc17c002ecc3cbd3d893e294296de0789e9c141cf4b725ddf"
 )
 s = src.decode()
 a = s.index("__global__ __launch_bounds__(512, 1) void shm_v5_allreduce_kernel(")
