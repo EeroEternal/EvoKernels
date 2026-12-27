@@ -815,11 +815,17 @@ def _load_gdn_replayssm_kernels() -> dict[str, Any]:
         k_base = k_cache + slot * stride_k_slot + i_h * R * K
         g_base = g_cache + slot * stride_g_slot + i_hv * R
 
-        b_kh = tl.load(k_base + hist_rows[:, None] * K + o_k[None, :])
-        b_kh = tl.where(is_hist[:, None], b_kh, 0.0).to(b_kh.dtype)
-        b_dh = tl.load(d_base + hist_rows[:, None] * V + o_v[None, :])
-        b_dh = tl.where(is_hist[:, None], b_dh, 0.0).to(b_dh.dtype)
-        b_Gh = tl.where(is_hist, tl.load(g_base + hist_rows), 0.0)
+        b_kh = tl.load(
+            k_base + hist_rows[:, None] * K + o_k[None, :],
+            mask=is_hist[:, None],
+            other=0.0,
+        )
+        b_dh = tl.load(
+            d_base + hist_rows[:, None] * V + o_v[None, :],
+            mask=is_hist[:, None],
+            other=0.0,
+        )
+        b_Gh = tl.load(g_base + hist_rows, mask=is_hist, other=0.0)
         g_start = tl.sum(tl.where(o_hist == committed - 1, b_Gh, 0.0), 0)
 
         b_kf = b_k.to(tl.float32)
@@ -843,10 +849,12 @@ def _load_gdn_replayssm_kernels() -> dict[str, Any]:
             b_kh0 = tl.dot(b_kf.to(tl.bfloat16), b_h)
             b_qh0 = tl.dot(b_qf.to(tl.bfloat16), b_h)
         else:
-            b_kh0 = tl.dot(b_kn, b_h)
-            b_qh0 = tl.dot(b_qn, b_h)
+            b_kh0 = tl.dot(b_kf.to(b_h.dtype), b_h)
+            b_qh0 = tl.dot(b_qf.to(b_h.dtype), b_h)
 
-        hist_decay = tl.exp(b_G[:, None] - b_Gh[None, :])
+        hist_decay = tl.exp(
+            tl.where(is_hist[None, :], b_G[:, None] - b_Gh[None, :], 0.0)
+        )
         if RING_FP32:
             b_kh_hi, b_kh_lo = _split_hi_lo(b_kh, DOT_DTYPE)
             b_dh_hi, b_dh_lo = _split_hi_lo(b_dh, DOT_DTYPE)
@@ -861,7 +869,11 @@ def _load_gdn_replayssm_kernels() -> dict[str, Any]:
         if STATE_FP32 and flush:
             b_Dc = (
                 b_dh.to(tl.float32)
-                * tl.where(is_hist, tl.exp(g_start - b_Gh), 0.0)[:, None]
+                * tl.where(
+                    is_hist,
+                    tl.exp(tl.where(is_hist, g_start - b_Gh, 0.0)),
+                    0.0,
+                )[:, None]
             )
             b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
             b_kht = tl.trans(b_kh_hi)
@@ -885,7 +897,9 @@ def _load_gdn_replayssm_kernels() -> dict[str, Any]:
         b_q_hist = tl.dot(b_q_hist_coeff.to(DOT_DTYPE), b_dh_hi)
 
         b_rhs = b_beta[:, None] * (b_v - tl.exp(b_G)[:, None] * b_kh0 - b_k_hist)
-        new_decay = tl.exp(b_G[:, None] - b_G[None, :])
+        new_decay = tl.exp(
+            tl.where(o_t[:, None] >= o_t[None, :], b_G[:, None] - b_G[None, :], 0.0)
+        )
         if RING_FP32:
             b_kk = tl.dot(b_kn_lo, tl.trans(b_kn), tl.dot(b_kn, tl.trans(b_kn_lo)))
             b_kk = tl.dot(b_kn, tl.trans(b_kn), b_kk * _LO_UNSCALE)
@@ -936,7 +950,11 @@ def _load_gdn_replayssm_kernels() -> dict[str, Any]:
         if not STATE_FP32 and flush:
             b_Dc = (
                 b_dh.to(tl.float32)
-                * tl.where(is_hist, tl.exp(g_start - b_Gh), 0.0)[:, None]
+                * tl.where(
+                    is_hist,
+                    tl.exp(tl.where(is_hist, g_start - b_Gh, 0.0)),
+                    0.0,
+                )[:, None]
             )
             b_Dc_hi = b_Dc.to(DOT_DTYPE)
             b_Dc_lo = (b_Dc - b_Dc_hi.to(tl.float32)).to(DOT_DTYPE)
@@ -953,8 +971,10 @@ def _load_gdn_replayssm_kernels() -> dict[str, Any]:
     @triton.jit(
         do_not_specialize=[
             "num_reqs",
-            "stride_state_slot",
-            "stride_slot_indices",
+            "stride_src_slot",
+            "stride_dst_slot",
+            "stride_src_indices",
+            "stride_dst_indices",
         ]
     )
     def _gdn_decode_state_uint2_copy_kernel(
@@ -963,30 +983,32 @@ def _load_gdn_replayssm_kernels() -> dict[str, Any]:
         src_slot_indices,
         dst_slot_indices,
         num_reqs,
-        stride_state_slot,
-        stride_slot_indices,
+        stride_src_slot,
+        stride_dst_slot,
+        stride_src_indices,
+        stride_dst_indices,
         U64_PER_SLOT: tl.constexpr,
         BLOCK_U64: tl.constexpr,
         PAD_SLOT_ID: tl.constexpr,
     ):
         """Vectorized 64-bit (`uint2` = 4xBF16/FP16) GDN state copy/move kernel."""
-        req = tl.program_id(0)
+        req = tl.program_id(0).to(tl.int64)
         tile = tl.program_id(1)
         if req >= num_reqs:
             return
-        src_slot = tl.load(src_slot_indices + req * stride_slot_indices).to(tl.int64)
-        dst_slot = tl.load(dst_slot_indices + req * stride_slot_indices).to(tl.int64)
+        src_slot = tl.load(src_slot_indices + req * stride_src_indices).to(tl.int64)
+        dst_slot = tl.load(dst_slot_indices + req * stride_dst_indices).to(tl.int64)
         if (src_slot == PAD_SLOT_ID) | (dst_slot == PAD_SLOT_ID):
             return
         offs = tile * BLOCK_U64 + tl.arange(0, BLOCK_U64)
         mask = offs < U64_PER_SLOT
         val = tl.load(
-            src_state_u64 + src_slot * stride_state_slot + offs,
+            src_state_u64 + src_slot * stride_src_slot + offs,
             mask=mask,
             other=0,
         )
         tl.store(
-            dst_state_u64 + dst_slot * stride_state_slot + offs,
+            dst_state_u64 + dst_slot * stride_dst_slot + offs,
             val,
             mask=mask,
         )
@@ -997,6 +1019,10 @@ def _load_gdn_replayssm_kernels() -> dict[str, Any]:
         "uint2_state_copy": _gdn_decode_state_uint2_copy_kernel,
     }
     return _REPLAYSSM_KERNELS
+
+
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
 
 
 def gdn_replayssm_verify(
@@ -1025,9 +1051,18 @@ def gdn_replayssm_verify(
     import triton
     import triton.language as tl
 
+    if cu_seqlens.ndim != 1 or int(cu_seqlens.stride(0)) != 1:
+        raise ValueError("cu_seqlens must be a contiguous 1D tensor")
+    if slot_indices.ndim != 1 or ring_start.ndim != 1 or num_committed.ndim != 1:
+        raise ValueError("slot_indices, ring_start, and num_committed must be 1D tensors")
+    if a_log.ndim != 1 or dt_bias.ndim != 1 or int(a_log.stride(0)) != 1 or int(dt_bias.stride(0)) != 1:
+        raise ValueError("a_log and dt_bias must be contiguous 1D tensors")
+    if mixed_qkv.ndim != 2 or a.ndim != 2 or b.ndim != 2 or out.ndim != 3:
+        raise ValueError("mixed_qkv/a/b must be 2D and out must be 3D [total_tokens, HV, V]")
+    if state.ndim != 4 or d_cache.ndim != 4 or k_cache.ndim != 4 or g_cache.ndim != 3:
+        raise ValueError("state/d_cache/k_cache must be 4D and g_cache must be 3D")
+
     num_requests = int(cu_seqlens.numel()) - 1
-    if num_requests <= 0:
-        return
     hv_dim, v_dim = int(out.shape[-2]), int(out.shape[-1])
     k_dim = int(state.shape[-1])
     h_dim = int(k_cache.shape[1])
@@ -1037,15 +1072,83 @@ def gdn_replayssm_verify(
         raise ValueError(
             f"d_cache ring length {r_len} < required R = B + 1 + T = {cfg.ring_size}"
         )
+    if h_dim <= 0 or hv_dim <= 0 or (hv_dim % h_dim) != 0:
+        raise ValueError(f"HV ({hv_dim}) must be a positive multiple of H ({h_dim})")
+    if not _is_power_of_two(k_dim) or k_dim < 16:
+        raise ValueError(f"gdn_replayssm_verify requires power-of-2 K >= 16, got K={k_dim}")
+    if v_dim < 16 or (v_dim % 16) != 0:
+        raise ValueError(f"gdn_replayssm_verify requires V >= 16 and divisible by 16, got V={v_dim}")
+    if tuple(state.shape[1:]) != (hv_dim, v_dim, k_dim) or tuple(state.stride()[1:]) != (
+        v_dim * k_dim,
+        k_dim,
+        1,
+    ):
+        raise ValueError(
+            f"state must have shape [slots, {hv_dim}, {v_dim}, {k_dim}] with contiguous inner dims"
+        )
+    if tuple(d_cache.shape[1:]) != (hv_dim, r_len, v_dim) or tuple(d_cache.stride()[1:]) != (
+        r_len * v_dim,
+        v_dim,
+        1,
+    ):
+        raise ValueError(
+            f"d_cache must have shape [slots, {hv_dim}, {r_len}, {v_dim}] with contiguous inner dims"
+        )
+    if tuple(k_cache.shape[1:]) != (h_dim, r_len, k_dim) or tuple(k_cache.stride()[1:]) != (
+        r_len * k_dim,
+        k_dim,
+        1,
+    ):
+        raise ValueError(
+            f"k_cache must have shape [slots, {h_dim}, {r_len}, {k_dim}] with contiguous inner dims"
+        )
+    if tuple(g_cache.shape[1:]) != (hv_dim, r_len) or tuple(g_cache.stride()[1:]) != (r_len, 1):
+        raise ValueError(
+            f"g_cache must have shape [slots, {hv_dim}, {r_len}] with contiguous inner dims"
+        )
+    expected_qkv_width = 2 * h_dim * k_dim + hv_dim * v_dim
+    if int(mixed_qkv.shape[1]) != expected_qkv_width or int(mixed_qkv.stride(1)) != 1:
+        raise ValueError(
+            f"mixed_qkv must have contiguous width {expected_qkv_width}, got shape {tuple(mixed_qkv.shape)}"
+        )
+    if (
+        int(a.shape[1]) != hv_dim
+        or int(b.shape[1]) != hv_dim
+        or int(a.stride(1)) != 1
+        or int(b.stride(1)) != 1
+        or int(a_log.shape[0]) != hv_dim
+        or int(dt_bias.shape[0]) != hv_dim
+    ):
+        raise ValueError(f"a, b, a_log, dt_bias must match HV={hv_dim} with contiguous last dim")
+    if not out.is_contiguous():
+        raise ValueError("out must be contiguous [total_tokens, HV, V]")
+    if int(slot_indices.shape[0]) < max(num_requests, 0):
+        raise ValueError(
+            f"slot_indices length ({int(slot_indices.shape[0])}) < num_requests ({num_requests})"
+        )
 
     dtype_map = {
         torch.float32: tl.float32,
         torch.float16: tl.float16,
         torch.bfloat16: tl.bfloat16,
     }
+    if state.dtype not in dtype_map or d_cache.dtype not in dtype_map:
+        raise ValueError(f"Unsupported state/ring dtype: state={state.dtype}, d_cache={d_cache.dtype}")
+    if k_cache.dtype != d_cache.dtype:
+        raise ValueError(f"k_cache.dtype ({k_cache.dtype}) must match d_cache.dtype ({d_cache.dtype})")
+    if g_cache.dtype != torch.float32:
+        raise ValueError(f"g_cache.dtype must be float32, got {g_cache.dtype}")
+    if num_requests <= 0:
+        return
+
     state_fp32 = state.dtype == torch.float32
     ring_fp32 = d_cache.dtype == torch.float32
-    block_v = min(v_dim, 32 if num_requests * hv_dim <= 64 else 64)
+    if (v_dim % 64) == 0 and num_requests * hv_dim > 64:
+        block_v = 64
+    elif (v_dim % 32) == 0:
+        block_v = 32
+    else:
+        block_v = 16
     kernels = _load_gdn_replayssm_kernels()
     kernels["verify"][(num_requests * hv_dim * (v_dim // block_v),)](
         mixed_qkv,
@@ -1077,7 +1180,7 @@ def gdn_replayssm_verify(
         T=max_query_len,
         LOGICAL_WINDOW=logical_window,
         R=r_len,
-        BT=max(triton.next_power_of_2(max_query_len), 2),
+        BT=max(triton.next_power_of_2(max_query_len), 16),
         BH=max(triton.next_power_of_2(logical_window), 16),
         H=h_dim,
         HV=hv_dim,
@@ -1105,6 +1208,20 @@ def gdn_decode_state_uint2_copy(
     """Copy BF16/FP16 GDN state slots using aligned 64-bit (`uint2` = 4x16-bit) loads/stores."""
     import torch
 
+    if src_state.ndim < 2 or dst_state.ndim != src_state.ndim:
+        raise ValueError(
+            f"src_state and dst_state must have matching ndim >= 2, got {src_state.ndim} and {dst_state.ndim}"
+        )
+    if tuple(src_state.shape[1:]) != tuple(dst_state.shape[1:]):
+        raise ValueError(
+            f"Per-slot state shape mismatch: {tuple(src_state.shape[1:])} != {tuple(dst_state.shape[1:])}"
+        )
+    if src_slot_indices.ndim != 1 or dst_slot_indices.ndim != 1:
+        raise ValueError("src_slot_indices and dst_slot_indices must be 1D tensors")
+    if tuple(src_slot_indices.shape) != tuple(dst_slot_indices.shape):
+        raise ValueError(
+            f"Slot index shape mismatch: {tuple(src_slot_indices.shape)} != {tuple(dst_slot_indices.shape)}"
+        )
     if src_state.dtype not in (torch.bfloat16, torch.float16) or dst_state.dtype != src_state.dtype:
         raise ValueError("gdn_decode_state_uint2_copy requires matching BF16/FP16 tensors")
     check_uint2_state4_alignment(
@@ -1122,9 +1239,25 @@ def gdn_decode_state_uint2_copy(
     num_reqs = int(src_slot_indices.numel())
     if num_reqs <= 0:
         return
-    u64_per_slot = int(src_state[0].numel()) // UINT2_STATE_ELEMENTS
-    src_u64 = src_state.view(torch.int64).reshape(src_state.shape[0], -1)
-    dst_u64 = dst_state.view(torch.int64).reshape(dst_state.shape[0], -1)
+    if int(src_state.shape[0]) == 0 or int(dst_state.shape[0]) == 0:
+        raise ValueError("src_state and dst_state must have at least 1 slot when num_reqs > 0")
+    if not src_state[0].is_contiguous() or not dst_state[0].is_contiguous():
+        raise ValueError("Each slot in src_state and dst_state must be contiguous for uint2 copy")
+    slot_elems = int(src_state[0].numel())
+    if (slot_elems % UINT2_STATE_ELEMENTS) != 0:
+        raise ValueError(f"Per-slot element count ({slot_elems}) must be divisible by {UINT2_STATE_ELEMENTS}")
+
+    u64_per_slot = slot_elems // UINT2_STATE_ELEMENTS
+    src_u64 = torch.as_strided(
+        src_state.view(torch.int64),
+        (int(src_state.shape[0]), u64_per_slot),
+        (int(src_state.stride(0)) // UINT2_STATE_ELEMENTS, 1),
+    )
+    dst_u64 = torch.as_strided(
+        dst_state.view(torch.int64),
+        (int(dst_state.shape[0]), u64_per_slot),
+        (int(dst_state.stride(0)) // UINT2_STATE_ELEMENTS, 1),
+    )
     block_u64 = 256
     grid = (num_reqs, (u64_per_slot + block_u64 - 1) // block_u64)
     kernels = _load_gdn_replayssm_kernels()
@@ -1135,7 +1268,9 @@ def gdn_decode_state_uint2_copy(
         dst_slot_indices,
         num_reqs,
         src_u64.stride(0),
+        dst_u64.stride(0),
         src_slot_indices.stride(0),
+        dst_slot_indices.stride(0),
         U64_PER_SLOT=u64_per_slot,
         BLOCK_U64=block_u64,
         PAD_SLOT_ID=pad_slot_id,

@@ -149,6 +149,29 @@ def unpack_e2m1_pair(byte: int) -> tuple[int, int]:
     return (byte & 0x0F, (byte >> 4) & 0x0F)
 
 
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def select_draft_lm_head_block_k(hidden_dim: int) -> int:
+    """Select a power-of-2 Triton `BLOCK_K >= 32` for NVFP4 draft `lm_head`.
+
+    Ensures `HALF_K = BLOCK_K // 2` (`16`, `32`, or `64`) and
+    `GROUPS_PER_TILE = BLOCK_K // 16` (`2`, `4`, or `8`) are always powers of 2
+    for `tl.arange(...)` and 4-byte Blackwell `cvt.rn.f16x2.e2m1x2` loads even
+    when `hidden_dim` is a non-power-of-2 multiple of 16 (e.g. 16, 48, 96, 144).
+    """
+    if hidden_dim <= 0 or (hidden_dim % NVFP4_GROUP_SIZE) != 0:
+        raise ValueError(
+            f"hidden_dim must be a positive multiple of {NVFP4_GROUP_SIZE}, got {hidden_dim}"
+        )
+    if hidden_dim <= 32:
+        return 32
+    if hidden_dim <= 64:
+        return 64
+    return 128
+
+
 def nvfp4_qsa_row_bytes(head_dim: int) -> int:
     """Total packed bytes per QSA NVFP4 KV head row: `head_dim // 2 + head_dim // 16`."""
     if head_dim <= 0 or (head_dim % NVFP4_GROUP_SIZE) != 0:
@@ -499,8 +522,8 @@ def _load_nvfp4_qsa_kernels() -> dict[str, Any]:
         PAGE_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        head = tl.program_id(1)
+        row = tl.program_id(0).to(tl.int64)
+        head = tl.program_id(1).to(tl.int64)
         slot = tl.load(slots + row).to(tl.int64)
         page = slot // PAGE_SIZE
         if slot < 0 or page >= num_blocks:
@@ -508,7 +531,7 @@ def _load_nvfp4_qsa_kernels() -> dict[str, Any]:
         dims = tl.arange(0, HEAD_DIM)
         x = tl.load(
             rows
-            + row.to(tl.int64) * stride_row
+            + row * stride_row
             + head * stride_row_head
             + dims * stride_row_dim
         ).to(tl.float32)
@@ -567,12 +590,12 @@ def _load_nvfp4_qsa_kernels() -> dict[str, Any]:
         NATIVE_E2M1: tl.constexpr,
     ):
         HALF: tl.constexpr = HEAD_DIM // 2
-        row = tl.program_id(0)
-        kv_head = tl.program_id(1)
+        row = tl.program_id(0).to(tl.int64)
+        kv_head = tl.program_id(1).to(tl.int64)
         if row >= num_rows:
             return
         request = tl.load(token_to_req_ptr + row)
-        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1).to(tl.int64)
 
         head_offsets = tl.arange(0, BLOCK_M)
         pair_offsets = tl.arange(0, HALF)
@@ -583,7 +606,7 @@ def _load_nvfp4_qsa_kernels() -> dict[str, Any]:
         q_even_ptrs = (
             q_ptr
             + row * stride_q_row
-            + (first_head + head_offsets[:, None]) * stride_q_head
+            + (first_head + head_offsets[:, None].to(tl.int64)) * stride_q_head
             + 2 * pair_offsets[None, :]
         )
         q_even = tl.load(q_even_ptrs, mask=head_mask, other=0.0).to(tl.float16)
@@ -650,7 +673,7 @@ def _load_nvfp4_qsa_kernels() -> dict[str, Any]:
         tl.store(
             output_ptr
             + row * stride_output_row
-            + (first_head + head_offsets[:, None]) * stride_output_head
+            + (first_head + head_offsets[:, None].to(tl.int64)) * stride_output_head
             + dim_offsets[None, :],
             out_joined.to(output_ptr.dtype.element_ty),
             mask=head_mask,
@@ -684,34 +707,51 @@ def _load_nvfp4_qsa_kernels() -> dict[str, Any]:
         NATIVE_E2M1: tl.constexpr,
     ):
         """W4A16 NVFP4 draft `lm_head` projection kernel (`[M, K] x [V, K]^T -> [M, V]`)."""
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         v_tile = tl.program_id(1)
         if row >= num_rows:
             return
         v_offs = v_tile * BLOCK_V + tl.arange(0, BLOCK_V)
         v_mask = v_offs < vocab_size
+        v_offs_i64 = v_offs.to(tl.int64)
         acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
 
         half_bk: tl.constexpr = BLOCK_K // 2
         groups_bk: tl.constexpr = BLOCK_K // 16
+        half_hidden: tl.constexpr = HIDDEN_DIM // 2
+        num_scale_groups: tl.constexpr = HIDDEN_DIM // 16
         pair_offs = tl.arange(0, half_bk)
         group_offs = tl.arange(0, groups_bk)
 
-        for k0 in range(0, HIDDEN_DIM, BLOCK_K):
-            x_even = tl.load(x_ptr + row * stride_x_row + k0 + 2 * pair_offs).to(
-                tl.float32
-            )
-            x_odd = tl.load(x_ptr + row * stride_x_row + k0 + 2 * pair_offs + 1).to(
-                tl.float32
-            )
+        for k_tile in range(0, tl.cdiv(HIDDEN_DIM, BLOCK_K)):
+            k_base = k_tile * BLOCK_K
+            k_even_offs = k_base + 2 * pair_offs
+            k_odd_offs = k_even_offs + 1
+            mask_even = k_even_offs < HIDDEN_DIM
+            mask_odd = k_odd_offs < HIDDEN_DIM
+            pack_offs = (k_base // 2) + pair_offs
+            mask_pack = pack_offs < half_hidden
+            scale_group_offs = (k_base // 16) + group_offs
+            mask_scale = scale_group_offs < num_scale_groups
+
+            x_even = tl.load(
+                x_ptr + row * stride_x_row + k_even_offs,
+                mask=mask_even,
+                other=0.0,
+            ).to(tl.float32)
+            x_odd = tl.load(
+                x_ptr + row * stride_x_row + k_odd_offs,
+                mask=mask_odd,
+                other=0.0,
+            ).to(tl.float32)
             packed = tl.load(
-                w_packed_ptr + v_offs[:, None] * stride_w_row + (k0 // 2) + pair_offs[None, :],
-                mask=v_mask[:, None],
+                w_packed_ptr + v_offs_i64[:, None] * stride_w_row + pack_offs[None, :],
+                mask=v_mask[:, None] & mask_pack[None, :],
                 other=0,
             )
             scales = tl.load(
-                w_scale_ptr + v_offs[:, None] * stride_s_row + (k0 // 16) + group_offs[None, :],
-                mask=v_mask[:, None],
+                w_scale_ptr + v_offs_i64[:, None] * stride_s_row + scale_group_offs[None, :],
+                mask=v_mask[:, None] & mask_scale[None, :],
                 other=0,
             ).to(tl.float8e4nv, bitcast=True)
             scales_f = tl.reshape(
@@ -731,7 +771,7 @@ def _load_nvfp4_qsa_kernels() -> dict[str, Any]:
             acc += tl.sum(w_even_f * x_even[None, :] + w_odd_f * x_odd[None, :], axis=1)
 
         tl.store(
-            out_ptr + row * stride_out_row + v_offs,
+            out_ptr + row * stride_out_row + v_offs_i64,
             (acc * global_scale).to(out_ptr.dtype.element_ty),
             mask=v_mask,
         )
@@ -750,6 +790,44 @@ def qsa_store_nvfp4_kv_sm120(
     rows: Any,
 ) -> None:
     """Store post-RoPE K or V rows into a paged NVFP4 QSA cache on SM120."""
+    import torch
+
+    if cache.ndim != 4:
+        raise ValueError(f"cache must be 4D [num_blocks, page_size, kv_heads, row_bytes], got {cache.ndim}D")
+    if rows.ndim != 3:
+        raise ValueError(f"rows must be 3D [num_tokens, kv_heads, head_dim], got {rows.ndim}D")
+    if slot_mapping.ndim != 1:
+        raise ValueError(f"slot_mapping must be 1D [num_tokens], got {slot_mapping.ndim}D")
+    if int(slot_mapping.shape[0]) != int(rows.shape[0]):
+        raise ValueError(
+            f"slot_mapping length ({int(slot_mapping.shape[0])}) != rows.shape[0] ({int(rows.shape[0])})"
+        )
+    if int(cache.shape[2]) != int(rows.shape[1]):
+        raise ValueError(
+            f"cache kv_heads ({int(cache.shape[2])}) != rows kv_heads ({int(rows.shape[1])})"
+        )
+    page_size = int(cache.shape[1])
+    head_dim = int(rows.shape[2])
+    if page_size <= 0:
+        raise ValueError(f"cache page_size must be > 0, got {page_size}")
+    if not _is_power_of_two(head_dim) or head_dim < NVFP4_GROUP_SIZE:
+        raise ValueError(
+            f"qsa_store_nvfp4_kv_sm120 requires power-of-2 head_dim >= {NVFP4_GROUP_SIZE}, got {head_dim}"
+        )
+    expected_row_bytes = nvfp4_qsa_row_bytes(head_dim)
+    if int(cache.shape[3]) != expected_row_bytes:
+        raise ValueError(
+            f"cache row_bytes ({int(cache.shape[3])}) != expected {expected_row_bytes} for head_dim={head_dim}"
+        )
+    if cache.dtype != torch.uint8:
+        raise ValueError(f"cache must have dtype torch.uint8, got {cache.dtype}")
+    if rows.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"rows must be fp16/bf16/fp32, got {rows.dtype}")
+    if int(cache.stride(3)) != 1:
+        raise ValueError(f"cache last dim must be contiguous (stride=1), got stride(3)={int(cache.stride(3))}")
+    if int(slot_mapping.stride(0)) != 1:
+        raise ValueError(f"slot_mapping must be contiguous (stride=1), got stride(0)={int(slot_mapping.stride(0))}")
+
     if int(slot_mapping.numel()) == 0:
         return
     kernels = _load_nvfp4_qsa_kernels()
@@ -760,8 +838,8 @@ def qsa_store_nvfp4_kv_sm120(
         *cache.stride()[:3],
         *rows.stride(),
         int(cache.shape[0]),
-        PAGE_SIZE=int(cache.shape[1]),
-        HEAD_DIM=int(rows.shape[2]),
+        PAGE_SIZE=page_size,
+        HEAD_DIM=head_dim,
         num_warps=4,
     )
 
@@ -779,16 +857,81 @@ def qsa_nvfp4_decode_sm120(
     native_e2m1: bool = True,
 ) -> None:
     """Launch SM120 Triton QSA NVFP4 decode attention kernel."""
+    import torch
     import triton
+
+    if q.ndim != 3 or out.ndim != 3:
+        raise ValueError(f"q and out must be 3D [num_rows, q_heads, head_dim], got {q.ndim}D and {out.ndim}D")
+    if tuple(out.shape) != tuple(q.shape):
+        raise ValueError(f"out.shape {tuple(out.shape)} != q.shape {tuple(q.shape)}")
+    if k_cache.ndim != 4 or v_cache.ndim != 4:
+        raise ValueError("k_cache and v_cache must be 4D [num_blocks, page_size, kv_heads, row_bytes]")
+    if tuple(k_cache.shape) != tuple(v_cache.shape):
+        raise ValueError(f"k_cache.shape {tuple(k_cache.shape)} != v_cache.shape {tuple(v_cache.shape)}")
+    if selected_tokens.ndim != 2 or block_table.ndim != 2 or token_to_req.ndim != 1:
+        raise ValueError("selected_tokens and block_table must be 2D; token_to_req must be 1D")
 
     num_rows, num_q_heads, head_dim = (
         int(q.shape[0]),
         int(q.shape[1]),
         int(q.shape[2]),
     )
+    num_cache_blocks = int(k_cache.shape[0])
+    page_size = int(k_cache.shape[1])
+    num_kv_heads = int(k_cache.shape[2])
+    num_requests = int(block_table.shape[0])
+    page_table_width = int(block_table.shape[1])
+    num_selected = int(selected_tokens.shape[1])
+
+    if not _is_power_of_two(head_dim) or head_dim < 32:
+        raise ValueError(
+            f"qsa_nvfp4_decode_sm120 requires power-of-2 head_dim >= 32, got {head_dim}"
+        )
+    if num_kv_heads <= 0 or num_q_heads <= 0 or (num_q_heads % num_kv_heads) != 0:
+        raise ValueError(
+            f"num_q_heads ({num_q_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
+        )
+    expected_row_bytes = nvfp4_qsa_row_bytes(head_dim)
+    if int(k_cache.shape[3]) != expected_row_bytes:
+        raise ValueError(
+            f"k_cache row_bytes ({int(k_cache.shape[3])}) != expected {expected_row_bytes} for head_dim={head_dim}"
+        )
+    if num_cache_blocks <= 0 or page_size <= 0 or num_requests <= 0 or page_table_width <= 0:
+        raise ValueError(
+            f"cache/block_table dimensions must be > 0, got blocks={num_cache_blocks}, "
+            f"page_size={page_size}, num_requests={num_requests}, table_width={page_table_width}"
+        )
+    if int(selected_tokens.shape[0]) != num_rows or int(token_to_req.shape[0]) != num_rows:
+        raise ValueError(
+            f"selected_tokens.shape[0] ({int(selected_tokens.shape[0])}) and "
+            f"token_to_req.shape[0] ({int(token_to_req.shape[0])}) must match num_rows ({num_rows})"
+        )
+    if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
+        raise ValueError(f"k_cache/v_cache must have dtype torch.uint8, got {k_cache.dtype}/{v_cache.dtype}")
+    if q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"q must be fp16/bf16/fp32, got {q.dtype}")
+    if out.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"out must be fp16/bf16/fp32, got {out.dtype}")
+    if (
+        int(q.stride(2)) != 1
+        or int(out.stride(2)) != 1
+        or int(k_cache.stride(3)) != 1
+        or int(v_cache.stride(3)) != 1
+        or tuple(k_cache.stride()[:3]) != tuple(v_cache.stride()[:3])
+        or int(selected_tokens.stride(1)) != 1
+        or int(block_table.stride(1)) != 1
+        or int(token_to_req.stride(0)) != 1
+    ):
+        raise ValueError(
+            "qsa_nvfp4_decode_sm120 requires contiguous last dimensions and matching k_cache/v_cache strides"
+        )
+
     if num_rows == 0:
         return
-    num_kv_heads = int(k_cache.shape[2])
+    if num_selected == 0:
+        out.zero_()
+        return
+
     group_size = num_q_heads // num_kv_heads
     scale = (head_dim**-0.5) if softmax_scale is None else float(softmax_scale)
     kernels = _load_nvfp4_qsa_kernels()
@@ -809,11 +952,11 @@ def qsa_nvfp4_decode_sm120(
         out.stride(0),
         out.stride(1),
         num_rows,
-        int(k_cache.shape[0]),
-        int(block_table.shape[0]),
-        NUM_SELECTED=int(selected_tokens.shape[1]),
-        PAGE_SIZE=int(k_cache.shape[1]),
-        PAGE_TABLE_WIDTH=int(block_table.shape[1]),
+        num_cache_blocks,
+        num_requests,
+        NUM_SELECTED=num_selected,
+        PAGE_SIZE=page_size,
+        PAGE_TABLE_WIDTH=page_table_width,
         GROUP_SIZE=group_size,
         HEAD_DIM=head_dim,
         BLOCK_M=max(triton.next_power_of_2(group_size), 16),
@@ -834,25 +977,68 @@ def nvfp4_draft_lm_head_sm120(
     native_e2m1: bool = True,
 ) -> None:
     """Launch SM120 Triton NVFP4 W4A16 draft `lm_head` projection kernel."""
+    import torch
+
+    if hidden.ndim != 2 or packed_weight.ndim != 2 or block_scales.ndim != 2 or out.ndim != 2:
+        raise ValueError(
+            "nvfp4_draft_lm_head_sm120 requires 2D tensors: hidden [M, K], "
+            "packed_weight [V, K//2], block_scales [V, K//16], out [M, V]"
+        )
     num_rows, hidden_dim = int(hidden.shape[0]), int(hidden.shape[1])
+    block_k = select_draft_lm_head_block_k(hidden_dim)
     vocab_size = int(packed_weight.shape[0])
+    if tuple(packed_weight.shape) != (vocab_size, hidden_dim // 2):
+        raise ValueError(
+            f"packed_weight.shape {tuple(packed_weight.shape)} != ({vocab_size}, {hidden_dim // 2})"
+        )
+    if tuple(block_scales.shape) != (vocab_size, hidden_dim // NVFP4_GROUP_SIZE):
+        raise ValueError(
+            f"block_scales.shape {tuple(block_scales.shape)} != "
+            f"({vocab_size}, {hidden_dim // NVFP4_GROUP_SIZE})"
+        )
+    if tuple(out.shape) != (num_rows, vocab_size):
+        raise ValueError(f"out.shape {tuple(out.shape)} != ({num_rows}, {vocab_size})")
+    if packed_weight.dtype != torch.uint8:
+        raise ValueError(f"packed_weight must have dtype torch.uint8, got {packed_weight.dtype}")
+    if block_scales.dtype == torch.float8_e4m3fn:
+        scales_u8 = block_scales.view(torch.uint8)
+    elif block_scales.dtype == torch.uint8:
+        scales_u8 = block_scales
+    else:
+        raise ValueError(
+            f"block_scales must have dtype torch.uint8 or torch.float8_e4m3fn, got {block_scales.dtype}"
+        )
+    if hidden.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"hidden must be fp16/bf16/fp32, got {hidden.dtype}")
+    if out.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"out must be fp16/bf16/fp32, got {out.dtype}")
+    if (
+        int(hidden.stride(1)) != 1
+        or int(packed_weight.stride(1)) != 1
+        or int(scales_u8.stride(1)) != 1
+        or int(out.stride(1)) != 1
+    ):
+        raise ValueError("nvfp4_draft_lm_head_sm120 requires contiguous last dimensions (stride(1) == 1)")
+    gs = float(global_scale)
+    if not math.isfinite(gs) or gs <= 0.0:
+        raise ValueError(f"global_scale must be finite and > 0, got {global_scale}")
+
     if num_rows == 0 or vocab_size == 0:
         return
     block_v = 32
-    block_k = min(128, hidden_dim)
     grid = (num_rows, (vocab_size + block_v - 1) // block_v)
     kernels = _load_nvfp4_qsa_kernels()
     kernels["draft_lm_head"][grid](
         hidden,
         packed_weight,
-        block_scales,
-        float(global_scale),
+        scales_u8,
+        gs,
         out,
         num_rows,
         vocab_size,
         hidden.stride(0),
         packed_weight.stride(0),
-        block_scales.stride(0),
+        scales_u8.stride(0),
         out.stride(0),
         HIDDEN_DIM=hidden_dim,
         BLOCK_V=block_v,
@@ -884,6 +1070,7 @@ __all__ = [
     "qsa_nvfp4_decode_sm120",
     "qsa_store_nvfp4_kv_sm120",
     "quantize_nvfp4_draft_lm_head",
+    "select_draft_lm_head_block_k",
     "unpack_e2m1_pair",
     "unpack_nvfp4_qsa_kv_block",
     "unpack_nvfp4_qsa_kv_row",

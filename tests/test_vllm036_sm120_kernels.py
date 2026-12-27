@@ -58,6 +58,7 @@ from evokernels.sm120.nvfp4_qsa_kv import (
     pack_nvfp4_qsa_kv_block,
     pack_nvfp4_qsa_kv_row,
     quantize_nvfp4_draft_lm_head,
+    select_draft_lm_head_block_k,
     unpack_e2m1_pair,
     unpack_nvfp4_qsa_kv_block,
     unpack_nvfp4_qsa_kv_row,
@@ -512,6 +513,81 @@ class Nvfp4QsaKvAndDraftLmHeadTests(unittest.TestCase):
             n_q = math.sqrt(sum(b * b for b in q_logits[m]))
             cos = dot / (n_ref * n_q)
             self.assertGreater(cos, 0.985)
+
+    def test_select_draft_lm_head_block_k_always_power_of_two_and_validates(
+        self,
+    ) -> None:
+        valid_dims = (16, 32, 48, 64, 96, 112, 128, 144, 256, 2048, 2560)
+        for hidden_dim in valid_dims:
+            block_k = select_draft_lm_head_block_k(hidden_dim)
+            self.assertGreaterEqual(block_k, 32)
+            self.assertEqual(block_k & (block_k - 1), 0, f"BLOCK_K={block_k} not power of 2")
+            half_k = block_k // 2
+            groups = block_k // NVFP4_GROUP_SIZE
+            self.assertEqual(half_k & (half_k - 1), 0)
+            self.assertEqual(groups & (groups - 1), 0)
+            self.assertGreaterEqual(half_k, 16)
+            self.assertGreaterEqual(groups, 2)
+        self.assertEqual(select_draft_lm_head_block_k(16), 32)
+        self.assertEqual(select_draft_lm_head_block_k(32), 32)
+        self.assertEqual(select_draft_lm_head_block_k(48), 64)
+        self.assertEqual(select_draft_lm_head_block_k(64), 64)
+        self.assertEqual(select_draft_lm_head_block_k(96), 128)
+        self.assertEqual(select_draft_lm_head_block_k(144), 128)
+        self.assertEqual(select_draft_lm_head_block_k(2048), 128)
+
+        for bad_dim in (-16, 0, 1, 8, 15, 17, 24, 33, 100):
+            with self.assertRaises(ValueError, msg=f"Should reject hidden_dim={bad_dim}"):
+                select_draft_lm_head_block_k(bad_dim)
+
+    def test_nvfp4_draft_lm_head_and_qsa_kv_across_k_dims_vocab_tails_and_batches(
+        self,
+    ) -> None:
+        rng = random.Random(20260707)
+        all_k_dims = (16, 32, 48, 64, 96, 112, 128, 144, 256, 2048, 2560)
+        for hidden_dim in all_k_dims:
+            # Verify QSA KV pack/unpack exactness on grid-aligned values for every K.
+            exact_row = [
+                E2M1_MAGNITUDES[i % 8] * (1.0 if i % 2 == 0 else -1.0) * (2.0 ** (((i // 16) % 5) - 2))
+                for i in range(hidden_dim)
+            ]
+            packed = pack_nvfp4_qsa_kv_row(exact_row)
+            self.assertEqual(len(packed), nvfp4_qsa_row_bytes(hidden_dim))
+            unpacked = unpack_nvfp4_qsa_kv_row(packed, hidden_dim)
+            for got, want in zip(unpacked, exact_row):
+                self.assertAlmostEqual(got, want, places=6)
+
+            # Verify NVFP4 draft lm_head projection across every K dimension.
+            vocab = 4 if hidden_dim >= 2048 else 17
+            batch = 2 if hidden_dim >= 2048 else 3
+            weight = [_rand_vec(rng, hidden_dim, scale=0.25) for _ in range(vocab)]
+            hidden = [_rand_vec(rng, hidden_dim, scale=0.8) for _ in range(batch)]
+            qw = quantize_nvfp4_draft_lm_head(weight)
+            self.assertEqual(qw.hidden_size, hidden_dim)
+            self.assertEqual(len(qw.packed_weight[0]), hidden_dim // 2)
+            self.assertEqual(len(qw.block_scales[0]), hidden_dim // NVFP4_GROUP_SIZE)
+            deq = dequantize_nvfp4_draft_lm_head(qw)
+            q_logits = nvfp4_draft_lm_head_forward_reference(hidden, qw)
+            for m in range(batch):
+                for v in range(vocab):
+                    expected = sum(hidden[m][k] * deq[v][k] for k in range(hidden_dim))
+                    self.assertAlmostEqual(q_logits[m][v], expected, places=9)
+
+        # Verify non-multiple-of-BLOCK_V vocab tails and multi-row batches.
+        for vocab in (1, 17, 33, 65, 100):
+            hidden_dim = 48
+            weight = [_rand_vec(rng, hidden_dim, scale=0.2) for _ in range(vocab)]
+            qw = quantize_nvfp4_draft_lm_head(weight)
+            deq = dequantize_nvfp4_draft_lm_head(qw)
+            for batch in (1, 3, 7, 16):
+                hidden = [_rand_vec(rng, hidden_dim, scale=0.5) for _ in range(batch)]
+                q_logits = nvfp4_draft_lm_head_forward_reference(hidden, qw)
+                self.assertEqual(len(q_logits), batch)
+                self.assertEqual(len(q_logits[0]), vocab)
+                for m in range(batch):
+                    for v in range(vocab):
+                        expected = sum(hidden[m][k] * deq[v][k] for k in range(hidden_dim))
+                        self.assertAlmostEqual(q_logits[m][v], expected, places=9)
 
 
 class MonokernelContractTests(unittest.TestCase):
