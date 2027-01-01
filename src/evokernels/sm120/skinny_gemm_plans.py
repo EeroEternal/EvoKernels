@@ -514,17 +514,21 @@ def sm120_lm_head_needs_cublaslt_bias_route(
     accum_dtype: object = "fp32",
     epilogue: str = "none",
     data_ptr: int = 0,
+    element_size: int = 2,
     weight_ptr: int = 0,
+    weight_row_stride: int | None = None,
     out_ptr: int = 0,
     row_stride: int | None = None,
     out_stride: int | None = None,
+    out_element_size: int | None = None,
 ) -> bool:
     """True when SM120 TP=1 BF16 `lm_head` should route via zero-bias cuBLASLt.
 
     At `M in [17, 127]` on `(248320, 2048)`, cuBLAS selects an nvjet kernel (~2 ms)
     vs cuBLASLt (~0.7 ms). Above M=127 standard cuBLAS is faster again.
     Strictly requires BF16 input/weight/output, FP32 accumulation, `none` epilogue,
-    and 16-byte buffer/row alignment on input, weight, and output tensors.
+    matching element sizes, and 16-byte buffer/row alignment on input, weight, and
+    output tensors.
     """
     if batch_invariant or normalize_arch(arch) != SM120_ARCH:
         return False
@@ -540,6 +544,13 @@ def sm120_lm_head_needs_cublaslt_bias_route(
         return False
     if (in_dt, w_dt, out_dt, acc_dt, epi) != ("bf16", "bf16", "bf16", "fp32", "none"):
         return False
+    in_elem_size = _DTYPE_ELEMENT_SIZES[in_dt]
+    w_elem_size = _DTYPE_ELEMENT_SIZES[w_dt]
+    out_elem_size = _DTYPE_ELEMENT_SIZES[out_dt]
+    if element_size != in_elem_size:
+        return False
+    if out_element_size is not None and out_element_size != out_elem_size:
+        return False
     if data_ptr < 0 or weight_ptr < 0 or out_ptr < 0:
         return False
     if (data_ptr % CUBLASLT_ROW_ALIGNMENT_BYTES) != 0:
@@ -547,7 +558,13 @@ def sm120_lm_head_needs_cublaslt_bias_route(
     if (weight_ptr % CUBLASLT_ROW_ALIGNMENT_BYTES) != 0:
         return False
     if row_stride is not None:
-        if row_stride < k or (row_stride * _DTYPE_ELEMENT_SIZES[in_dt]) % CUBLASLT_ROW_ALIGNMENT_BYTES != 0:
+        if row_stride < k or (row_stride * in_elem_size) % CUBLASLT_ROW_ALIGNMENT_BYTES != 0:
+            return False
+    if weight_row_stride is not None:
+        if (
+            weight_row_stride < k
+            or (weight_row_stride * w_elem_size) % CUBLASLT_ROW_ALIGNMENT_BYTES != 0
+        ):
             return False
     return check_cublaslt_bf16_output_alignment(
         n, out_dt, out_stride=out_stride, out_ptr=out_ptr
@@ -710,10 +727,13 @@ def select_gemm_dispatch(
         accum_dtype=accum_dtype,
         epilogue=epilogue,
         data_ptr=data_ptr,
+        element_size=element_size,
         weight_ptr=weight_ptr,
+        weight_row_stride=weight_row_stride,
         out_ptr=out_ptr,
         row_stride=row_stride,
         out_stride=out_stride,
+        out_element_size=out_element_size,
     ):
         return ("cublaslt_zero_bias", None)
     return ("standard_gemm", None)

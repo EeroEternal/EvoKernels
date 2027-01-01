@@ -472,6 +472,40 @@ class SkinnyGemmPlansTests(unittest.TestCase):
             ),
             ("standard_gemm", None),
         )
+        # M=32 cuBLASLt fallback must also enforce weight_row_stride, element_size, and out_element_size.
+        self.assertEqual(
+            select_gemm_dispatch(
+                248320,
+                2048,
+                32,
+                row_stride=2048,
+                arch="sm_120",
+                element_size=2,
+                out_element_size=2,
+                weight_row_stride=2048,
+                out_stride=248320,
+            ),
+            ("cublaslt_zero_bias", None),
+        )
+        for bad_lt in (
+            dict(weight_row_stride=1),
+            dict(weight_row_stride=2049),
+            dict(weight_row_stride=2050),
+            dict(element_size=4),
+            dict(out_element_size=4),
+            dict(weight_ptr=8),
+            dict(data_ptr=8),
+            dict(row_stride=2050),
+        ):
+            lt_kwargs = dict(row_stride=2048)
+            lt_kwargs.update(bad_lt)
+            self.assertEqual(
+                select_gemm_dispatch(
+                    248320, 2048, 32, arch="sm_120", **lt_kwargs
+                ),
+                ("standard_gemm", None),
+                f"expected standard_gemm fallback for bad cuBLASLt args {bad_lt}",
+            )
 
         # FlashInfer #11588 (NVBug 7195053): BF16 output writes BF16 directly (needs N % 8 == 0),
         # while FP16 output stages via FP32 (needs N % 4 == 0, so N=12 is valid for FP16, invalid for BF16).
