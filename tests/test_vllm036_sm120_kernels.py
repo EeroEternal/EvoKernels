@@ -67,6 +67,8 @@ from evokernels.sm120.skinny_gemm_plans import (
     DualCacheEvidence,
     QWEN4_SM120_SKINNY_GEMM_PLANS,
     SkinnyGemmPlan,
+    check_cublaslt_bf16_output_alignment,
+    cublaslt_bf16_compute_dtype,
     padded_lm_head_vocab_size,
     select_gemm_dispatch,
     select_skinny_gemm_plan,
@@ -398,6 +400,124 @@ class SkinnyGemmPlansTests(unittest.TestCase):
         mode_std, plan_std = select_gemm_dispatch(248320, 2048, 128, row_stride=2048, arch="sm_120")
         self.assertEqual(mode_std, "standard_gemm")
         self.assertIsNone(plan_std)
+
+    def test_dtype_epilogue_and_replay_output_alignment_guards(self) -> None:
+        # FlashInfer #11230 class: same MNK and same 2-byte element_size, but FP16 output
+        # or input/weight/epilogue mismatch MUST NOT reuse a BF16/none plan.
+        self.assertIsNotNone(
+            select_skinny_gemm_plan(
+                64,
+                2048,
+                2,
+                row_stride=2048,
+                arch="sm_120",
+                input_dtype="torch.bfloat16",
+                weight_dtype="bfloat16",
+                output_dtype="bf16",
+                epilogue="none",
+            )
+        )
+        for kwargs in (
+            dict(output_dtype="fp16"),
+            dict(output_dtype="torch.float16"),
+            dict(input_dtype="fp16"),
+            dict(weight_dtype="fp16"),
+            dict(accum_dtype="bf16"),
+            dict(epilogue="bias"),
+            dict(output_dtype="unknown_dtype"),
+            dict(epilogue="unknown_epilogue"),
+            dict(element_size=4),
+            dict(out_element_size=4),
+        ):
+            self.assertIsNone(
+                select_skinny_gemm_plan(64, 2048, 2, row_stride=2048, arch="sm_120", **kwargs),
+                f"expected fallback None for {kwargs}",
+            )
+        self.assertEqual(
+            select_gemm_dispatch(
+                248320, 2048, 32, row_stride=2048, arch="sm_120", output_dtype="fp16"
+            ),
+            ("standard_gemm", None),
+        )
+        self.assertEqual(
+            select_gemm_dispatch(
+                248320, 2048, 32, row_stride=2048, arch="sm_120", epilogue="bias"
+            ),
+            ("standard_gemm", None),
+        )
+
+        # Replay pointer & output-row alignment checks on skinny GEMM and cuBLASLt routes.
+        for bad_align in (
+            dict(weight_ptr=2),
+            dict(weight_row_stride=2050),
+            dict(weight_row_stride=1024),
+            dict(out_ptr=2),
+            dict(out_ptr=8),
+            dict(out_stride=66),
+            dict(out_stride=32),
+        ):
+            self.assertIsNone(
+                select_skinny_gemm_plan(64, 2048, 2, row_stride=2048, arch="sm_120", **bad_align),
+                f"expected fallback None for bad alignment {bad_align}",
+            )
+        self.assertEqual(
+            select_gemm_dispatch(
+                248320, 2048, 32, row_stride=2048, arch="sm_120", out_ptr=8
+            ),
+            ("standard_gemm", None),
+        )
+        self.assertEqual(
+            select_gemm_dispatch(
+                248320, 2048, 32, row_stride=2048, arch="sm_120", out_stride=248322
+            ),
+            ("standard_gemm", None),
+        )
+        # M=32 cuBLASLt fallback must also enforce weight_row_stride, element_size, and out_element_size.
+        self.assertEqual(
+            select_gemm_dispatch(
+                248320,
+                2048,
+                32,
+                row_stride=2048,
+                arch="sm_120",
+                element_size=2,
+                out_element_size=2,
+                weight_row_stride=2048,
+                out_stride=248320,
+            ),
+            ("cublaslt_zero_bias", None),
+        )
+        for bad_lt in (
+            dict(weight_row_stride=1),
+            dict(weight_row_stride=2049),
+            dict(weight_row_stride=2050),
+            dict(element_size=4),
+            dict(out_element_size=4),
+            dict(weight_ptr=8),
+            dict(data_ptr=8),
+            dict(row_stride=2050),
+        ):
+            lt_kwargs = dict(row_stride=2048)
+            lt_kwargs.update(bad_lt)
+            self.assertEqual(
+                select_gemm_dispatch(
+                    248320, 2048, 32, arch="sm_120", **lt_kwargs
+                ),
+                ("standard_gemm", None),
+                f"expected standard_gemm fallback for bad cuBLASLt args {bad_lt}",
+            )
+
+        # FlashInfer #11588 (NVBug 7195053): BF16 output writes BF16 directly (needs N % 8 == 0),
+        # while FP16 output stages via FP32 (needs N % 4 == 0, so N=12 is valid for FP16, invalid for BF16).
+        self.assertEqual(cublaslt_bf16_compute_dtype("bf16"), "bf16")
+        self.assertEqual(cublaslt_bf16_compute_dtype("fp16"), "fp32")
+        self.assertEqual(cublaslt_bf16_compute_dtype("fp32"), "fp32")
+        self.assertFalse(check_cublaslt_bf16_output_alignment(12, "bf16"))
+        self.assertTrue(check_cublaslt_bf16_output_alignment(16, "bf16"))
+        self.assertTrue(check_cublaslt_bf16_output_alignment(12, "fp16"))
+        self.assertFalse(check_cublaslt_bf16_output_alignment(10, "fp16"))
+        self.assertFalse(check_cublaslt_bf16_output_alignment(16, "bf16", out_ptr=8))
+        self.assertFalse(check_cublaslt_bf16_output_alignment(16, "bf16", out_stride=20))
 
 
 class Nvfp4QsaKvAndDraftLmHeadTests(unittest.TestCase):
